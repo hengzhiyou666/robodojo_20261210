@@ -1,0 +1,38 @@
+diff --git a/env/environment/base_env.py b/env/environment/base_env.py
+index eb5ac44..bb33099 100644
+--- a/env/environment/base_env.py
++++ b/env/environment/base_env.py
+@@ -123,6 +123,7 @@ class BaseEnv(gym.Env):
+         self.sim_cfg.decimation = config.decimation
+         self.sim_cfg.sim.dt = config.get("dt", 1 / 60)
+         self.sim_cfg.sim.render_interval = config.get("render_interval", 1)
++        self.sim_cfg.sim.enable_scene_query_support = config.get("enable_scene_query_support", False)
+         self.sim_cfg.seed = self._global_seed if self._global_seed is not None else config.seed
+         if self.interactiveSceneCfg is None:
+             self.sim_cfg.scene = InteractiveSceneCfg(
+diff --git a/scripts/eval_policy.sh b/scripts/eval_policy.sh
+index 4c17e8a..13ed10e 100755
+--- a/scripts/eval_policy.sh
++++ b/scripts/eval_policy.sh
+@@ -131,6 +131,12 @@ for ext in "${KIT_ENABLE_EXTS[@]}"; do
+   KIT_ARGS+=" --enable ${ext}"
+ done
+ 
++display_args=(--headless)
++if [[ "${ROBODOJO_EVAL_GUI:-0}" == "1" ]]; then
++  export HEADLESS=0
++  display_args=()
++fi
++
+ # Generated once per eval invocation. Carries the same identity through
+ # os.execv inside main.py and bash-level retries below. Append $$ to
+ # defuse same-second collisions when the same task/config is launched
+@@ -158,7 +164,7 @@ while : ; do
+     --additional_info "$additional_info" \
+     --seed "$seed" \
+     --host "$host" \
+-    --headless \
++    "${display_args[@]}" \
+     "${extra_args[@]}" \
+     "$@"
+   rc=$?

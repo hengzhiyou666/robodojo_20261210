@@ -1,0 +1,188 @@
+"""Plan and validate the grasp or lift requested by Qwen without advancing physics."""
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from align_table import align_table
+from check_motion import (fixed_table_mount_spheres, plan_segment, recheck_segment,
+                          start_table_contacts, temporarily_mask_mount_spheres)
+from check_scene_clearance import finger_box, first_overlap, path_geometry
+from verify_sim_lift import LiftPathError, bottle_pose, plan_lift
+
+from .state import (GRIPPER_CLOSED_M, MotionPlan, commanded_aperture, get_arm,
+                    get_target, physics_steps)
+
+
+def _collision_checker(planner):
+    from curobo.collision_checking import RobotCollisionChecker, RobotCollisionCheckerCfg
+
+    return RobotCollisionChecker(RobotCollisionCheckerCfg.load_from_config(
+        robot_config=planner.motion_planner.config.trajopt_solver_config.robot_config,
+        device_cfg=planner.device_cfg,
+    ))
+
+
+def _arm_root(task_env, arm):
+    env_prefix = task_env.sim.scene.env_prim_paths[0]
+    index = task_env.robot_manager.robot_list.index(arm)
+    return f"{env_prefix}/robot{index}"
+
+
+def _plan_grasp(ctx, arm, candidate, label, attempt):
+    from utils.transformer import pose_to_matrix
+
+    task_env = ctx.task_env
+    manager = task_env.robot_manager
+    planner = manager.planner[arm.robot_name]
+    alignment = align_table(task_env, arm.arm_name)
+    base_pose = alignment["arm_base_pose_world"]
+    base = pose_to_matrix(base_pose)
+    arm_root = _arm_root(task_env, arm)
+    q = manager.get_joint(arm, env_idx_list=[0])[0]
+    live_tool = pose_to_matrix(manager.get_link_pose(arm, arm.ee_link_name, env_idx_list=[0])[0])
+    fingers = {}
+    for link in arm.gripper_finger_links:
+        world_finger = pose_to_matrix(manager.get_link_pose(arm, link, env_idx_list=[0])[0])
+        fingers[link] = (np.linalg.solve(live_tool, world_finger), *finger_box(task_env.stage, f"{arm_root}/{link}"))
+    table_contacts = start_table_contacts(planner, q, alignment, arm.base_link)
+    mounts = fixed_table_mount_spheres(manager, arm, planner, alignment, table_contacts)
+    if table_contacts and not mounts:
+        raise ValueError("机械臂起点与桌板重叠")
+
+    validator = _collision_checker(planner)
+    paths = {}
+    for segment_name, pose_field in (("pregrasp", "pregrasp_pose"), ("approach", "grasp_pose")):
+        attempt["stage"] = segment_name
+        with temporarily_mask_mount_spheres(planner.motion_planner, mounts):
+            segment = plan_segment(planner, q, candidate[pose_field], base_pose)
+        segment = recheck_segment(segment, planner, validator, alignment, mounts)
+        if segment["status"] != "success":
+            raise ValueError(f"{segment_name} 轨迹检查失败：{segment['reason']}")
+
+        positions = np.asarray(segment["position"], dtype=float)
+        velocities = np.asarray(segment["velocity"], dtype=float)
+        if len(positions) < 2:
+            raise ValueError(f"{segment_name} 未产生有效轨迹")
+        spheres, poses, links = path_geometry(planner, arm, positions, base)
+        allowed = () if segment_name == "pregrasp" else {(link, label) for link in fingers}
+        hit = first_overlap(ctx.scene_query, spheres, links, poses, fingers, ctx.roots,
+                            arm_root, arm.base_link, allowed)
+        if hit["hits"]:
+            collision = hit["hits"][0]
+            waypoint = hit["first_overlap_index"]
+            attempt.update(waypoint=waypoint, collision=collision)
+            location = f"（采样点索引 {waypoint}）" if waypoint is not None else ""
+            link = collision.get("link") or "机械臂"
+            obstacle = collision.get("collision_path") or collision.get("rigid_body_path") or collision["obstacle"]
+            raise ValueError(f"{segment_name} 轨迹{location}中 {link} 与 {obstacle} 重叠")
+        paths[segment_name] = positions, velocities
+        q = positions[-1]
+    return paths
+
+
+def _check_target_pose(target, current):
+    observed = target["initial_target_pose"]
+    delta = np.linalg.norm(current[:3, 3] - observed[:3, 3])
+    rotation = Rotation.from_matrix(observed[:3, :3].T @ current[:3, :3]).magnitude()
+    if delta > 0.008 or rotation > np.deg2rad(5):
+        raise ValueError("目标相对生成抓姿时已移动，请重新观察、检测并生成抓姿")
+
+
+def _plan_pickup_lift(ctx, arm, clearance, vertices, current, aperture, attempt):
+    manager = ctx.task_env.robot_manager
+    base_xy = manager.get_link_pose(arm, arm.base_link, env_idx_list=[0])[0][:2]
+    tool_xy = manager.get_link_pose(arm, arm.ee_link_name, env_idx_list=[0])[0][:2]
+    lateral = [(0.05, 0.0), (-0.05, 0.0), (0.0, 0.05), (0.0, -0.05)]
+    lateral.sort(key=lambda xy: np.linalg.norm(tool_xy + np.asarray(xy) - base_xy))
+    trials = []
+    attempt["lift_trials"] = trials
+    for dx, dy in [(0.0, 0.0), *lateral]:
+        offset = [dx, dy, ctx.lift_height_m]
+        trial = {"offset_world_m": offset}
+        trials.append(trial)
+        displacement = f"世界系 ΔXYZ = ({dx * 1000:+.0f}, {dy * 1000:+.0f}, {ctx.lift_height_m * 1000:+.0f}) mm"
+        try:
+            q, qd, *_ = plan_lift(ctx.task_env, arm, clearance, vertices, current, aperture,
+                                  lift_m=ctx.lift_height_m, max_xy_m=0.012, xy_offset_m=(dx, dy))
+        except LiftPathError as exc:
+            trial.update(status="failed", reason=str(exc))
+            ctx.log(f"抬升规划：{displacement} 未通过，{exc}")
+            continue
+        trial["status"] = "success"
+        ctx.log(f"抬升规划：{displacement} 通过持物轨迹检查")
+        return {"lift": (q, qd)}, offset
+    reasons = "；".join(dict.fromkeys(trial["reason"] for trial in trials))
+    raise ValueError(f"当前抓姿的 {len(trials)} 个抬升终点均未通过检查。{reasons}")
+
+
+def check_motion(ctx, phase, arm, candidate_id=None):
+    """Check exactly one candidate with the requested arm, or check the loaded lift."""
+    robot = get_arm(ctx, arm)
+    attempt = {"arm": arm, "phase": phase}
+    ctx.motion_attempts.append(attempt)
+    try:
+        return _check_and_store(ctx, phase, robot, candidate_id, attempt)
+    except (ValueError, RuntimeError) as exc:
+        attempt.update(status="failed", reason=str(exc))
+        raise
+
+
+def _check_and_store(ctx, phase, arm, candidate_id, attempt):
+    task_env = ctx.task_env
+    layout = task_env.scene_manager.layout_manager
+    aperture = commanded_aperture(ctx, arm)
+    if phase == "grasp":
+        if ctx.grasp_arm is not None:
+            raise ValueError("夹爪仍处于抓取状态，新的接近规划需要先打开它")
+        if not np.isclose(aperture, arm.gripper_scale[1], rtol=0, atol=1e-6):
+            raise ValueError("预抓取规划需要夹爪张开")
+        if type(candidate_id) is not int or candidate_id not in ctx.candidates:
+            raise ValueError("请提供 generate_grasp_pose 返回的有效 candidate_id")
+        record = ctx.candidates[candidate_id]
+        object_id = record["object_id"]
+        attempt.update(rank=candidate_id, crosswise_error_deg=record["angle_error"])
+        candidate = record["candidate"]
+        if "grip_width_mm" in candidate:
+            attempt.update(grip_width_mm=round(candidate["grip_width_mm"], 1),
+                           center_offset_mm=round(candidate["center_offset_mm"], 1))
+            ctx.log(f"检查抓姿 {candidate_id}：预计夹持宽 {attempt['grip_width_mm']} mm，"
+                    f"距可见轮廓中心 {attempt['center_offset_mm']} mm")
+        target = get_target(ctx, object_id)
+        current = bottle_pose(layout, target["target_label"])
+        _check_target_pose(target, current)
+        task_env.render()
+        paths = _plan_grasp(ctx, arm, candidate, target["target_label"], attempt)
+    elif phase == "lift":
+        if (ctx.grasp_arm != arm.arm_name
+                or not np.isclose(aperture, GRIPPER_CLOSED_M, rtol=0, atol=1e-6)):
+            raise ValueError("抬升规划需要当前机械臂已在抓姿位置闭爪")
+        held_candidate_id = ctx.last_grasp.candidate_id
+        if candidate_id is not None and candidate_id != held_candidate_id:
+            raise ValueError(f"抬升计划使用当前已闭爪的候选 {held_candidate_id}")
+        candidate_id = held_candidate_id
+        object_id = ctx.grasp_object_id
+        target = get_target(ctx, object_id)
+        label = target["target_label"]
+        current = bottle_pose(layout, label)
+        vertices = np.asarray(target["vertices"], dtype=float)
+        if vertices.ndim != 2 or vertices.shape[1] != 3 or len(vertices) < 4 or not np.isfinite(vertices).all():
+            raise ValueError("目标缺少可用的碰撞网格")
+        arm_root = _arm_root(task_env, arm)
+        fingers = {link: f"{arm_root}/{link}" for link in arm.gripper_finger_links}
+        paths, lift_offset = _plan_pickup_lift(ctx, arm, (ctx.roots, label, fingers),
+                                               vertices, current, aperture, attempt)
+    else:
+        raise ValueError(f"未知规划阶段 {phase!r}")
+
+    plan_id = f"plan_{len(ctx.plans) + 1}"
+    ctx.plans[plan_id] = MotionPlan(arm.arm_name, object_id, candidate_id, paths,
+                                    physics_steps(ctx), current)
+    attempt.pop("stage", None)
+    attempt.update(status="success", plan_id=plan_id)
+    result = {"plan_id": plan_id, "phase": phase, "arm": arm.arm_name, "candidate_id": candidate_id,
+              "object_id": object_id, "segments": list(paths)}
+    if phase == "lift":
+        result["planned_rise_m"] = ctx.lift_height_m
+        result["planned_offset_world_m"] = lift_offset
+    return result
+

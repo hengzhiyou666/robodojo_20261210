@@ -1,0 +1,39 @@
+# External checkouts, model weights and run artifacts (see setup/).
+/1_models/
+/3_benchmark/
+/5_references/
+/6_runs/
+/7_录制的视频/
+/2_harness_*.zip
+/re
+
+# Local Python/CUDA environments and build products.
+.venv*/
+.conda/
+.cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+*.so
+*.safetensors
+*.pth
+*.ckpt
+*.whl
+
+# Local settings, credentials and editor state.
+.env
+.env.*
+!.env.example
+.aws/
+.ssh/
+.codex/
+.agents/
+.vscode/
+.idea/
+*.log
+*.swp
+.DS_Store
