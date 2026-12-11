@@ -76,6 +76,9 @@ def move_arm(ctx, plan_id, segment):
     if segment != "lift":
         ctx.last_grasp = None
     start_steps = playback.steps
+    arms_used = ctx.report.setdefault("arms_used", [])
+    if plan.arm not in arms_used:
+        arms_used.append(plan.arm)
     playback.move(arm, positions, velocities)
     result = {"plan_id": plan_id, "segment": segment, "arm": plan.arm, "object_id": plan.object_id}
     if segment == "lift":

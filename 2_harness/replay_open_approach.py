@@ -91,7 +91,7 @@ def run_approach(task_env, source, video_path):
     arm_root = f"{task_env.sim.scene.env_prim_paths[0]}/robot{manager.robot_list.index(right)}"
     planner = manager.planner[right.robot_name]
     world_from_base = pose_to_matrix(plan["table_alignment"]["arm_base_pose_world"])
-    bounds = {link: finger_box(task_env.stage, f"{arm_root}/{link}") for link in right.gripper_finger_links}
+    bounds = {link: finger_box(task_env.sim.scene.stage, f"{arm_root}/{link}") for link in right.gripper_finger_links}
     query = get_physx_scene_query_interface()
     object_start = bottle_positions(task_env)
     completed = 0

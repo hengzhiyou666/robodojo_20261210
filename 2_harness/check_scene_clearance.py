@@ -207,7 +207,7 @@ def audit(task_env, plan, try_next, skip_ranks):
     fingers = {}
     for link in arm.gripper_finger_links:
         current = pose_to_matrix(manager.get_link_pose(arm, link, env_idx_list=[0])[0])
-        center, half = finger_box(task_env.stage, f"{arm_root}/{link}")
+        center, half = finger_box(task_env.sim.scene.stage, f"{arm_root}/{link}")
         fingers[link] = (np.linalg.solve(live_tool, current), center, half)
 
     results = []

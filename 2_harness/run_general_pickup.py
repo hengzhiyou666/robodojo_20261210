@@ -24,6 +24,15 @@ def log(message):
     print(f"[pickup] {message}", flush=True)
 
 
+def round_report_path(batch_dir, layout_id):
+    return batch_dir / f"round_{layout_id + 1:02d}" / "pickup.json"
+
+
+def arm_names(report):
+    labels = {"left_arm": "左臂", "right_arm": "右臂"}
+    return "、".join(labels[arm] for arm in report.get("arms_used", [])) or "未移动机械臂"
+
+
 @dataclass
 class PickupContext:
     task_env: object
@@ -130,21 +139,35 @@ def run_episode(task_env, run_dir, report):
 def eval_one_episode(TASK_ENV, model_client):
     output = Path(os.environ["ROBODOJO_P0_REPORT"])
     report = {"passed": False}
+    batch_size = int(os.environ.get("ROBODOJO_PICKUP_BATCH_SIZE", "0"))
+    if batch_size:
+        layout_id = int(TASK_ENV.current_env_seed_map[0])
+        if not 0 <= layout_id < batch_size:
+            raise ValueError(f"布局 {layout_id} 超出本批次范围")
+        output = round_report_path(output.parent, layout_id)
+        output.parent.mkdir(exist_ok=True)
+        report["layout"] = layout_id
+        log(f"━━━━━━━━ 第 {layout_id + 1:02d}/{batch_size:02d} 轮 · 布局 {layout_id} ━━━━━━━━")
     try:
         run_episode(TASK_ENV, output.parent, report)
     except (OSError, RuntimeError, ValueError, KeyError) as exc:
         report.update(passed=False, error=str(exc))
         log(f"本回合未通过 · {exc}")
+    except Exception as exc:
+        # Keep the simulator's traceback and the cause in the per-layout report.
+        report["error"] = f"{type(exc).__name__}: {exc}"
+        report["passed"] = False
+        log(f"本回合异常 · {report['error']}")
+        raise
     finally:
         output.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        if batch_size:
+            status = "通过" if report["passed"] else "未通过"
+            log(f"第 {layout_id + 1:02d}/{batch_size:02d} 轮{status} · {arm_names(report)}")
         log(f"报告 · {output}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--headless", action="store_true", help="只录制画面，省略 Isaac Sim 窗口")
-    parser.add_argument("--verbose", action="store_true", help="终端同时显示仿真的原始日志")
-    args = parser.parse_args()
+def require_runtime(parser):
     for name in (".venv-qwen-p0/bin/python", "2_harness/agent/model_session.py",
                  "5_references/GraspGenX/.venv/bin/python", "2_harness/generate_grasp_pose.py"):
         path = PROJECT / name
@@ -154,6 +177,14 @@ def main():
 
     if not torch.cuda.is_available():
         parser.exit(1, "[pickup] 当前进程无法访问 CUDA，请在可用的 NVIDIA GPU 环境中运行。\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--headless", action="store_true", help="只录制画面，省略 Isaac Sim 窗口")
+    parser.add_argument("--verbose", action="store_true", help="终端同时显示仿真的原始日志")
+    args = parser.parse_args()
+    require_runtime(parser)
     try:
         output = table_tools.run_task_episode(
             __file__, task="general_pickup", run_prefix="robodojo_pickup_", report_name="pickup.json",

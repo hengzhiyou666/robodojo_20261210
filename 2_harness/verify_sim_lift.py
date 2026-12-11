@@ -186,7 +186,7 @@ def plan_lift(task_env, arm, clearance, vertices, initial_bottle, minimum_comman
     for link, actual_q in zip(arm.gripper_finger_links, jaw_positions, strict=True):
         world_from_finger = pose_to_matrix(manager.get_link_pose(arm, link, env_idx_list=[0])[0])
         tool_from_finger = np.linalg.solve(initial_tool, world_from_finger)
-        center, half = finger_box(task_env.stage, finger_paths[link])
+        center, half = finger_box(task_env.sim.scene.stage, finger_paths[link])
         # The ARX X5 fingers translate inward along opposite tool-Y axes.
         inward = np.array([0., -np.sign(tool_from_finger[1, 3]), 0.])
         stroke = tool_from_finger[:3, :3].T @ inward * max(0., actual_q - minimum_command)

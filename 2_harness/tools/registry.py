@@ -34,8 +34,9 @@ def pickup_registry():
               ["observation_id", "name"], observation_id=string, name=string, color={"type": ["string", "null"]}),
         _tool(measure_object, "Measure one detected object from its aligned mask and depth. Returns its world "
               "position and stores its 3D point cloud.", ["object_id"], object_id=string),
-        _tool(generate_grasp_pose, "Use GraspGenX on a measured object. Returns ranked candidate IDs and a recommended "
-              "arm. Repeat on the same object to see more if remaining_candidate_count is positive.",
+        _tool(generate_grasp_pose, "Use GraspGenX on a measured object. For each candidate, ik_arms lists arms with "
+              "solutions at both endpoints. Returns a recommended candidate and arm. Repeat on the same object "
+              "to check more candidates if remaining_unchecked_count is positive.",
               ["object_id"], object_id=string),
         _tool(check_motion, "Plan and collision-check motion for the chosen arm. Phase grasp needs one candidate_id "
               "and returns a plan with pregrasp and approach segments. Phase lift checks the currently grasped "

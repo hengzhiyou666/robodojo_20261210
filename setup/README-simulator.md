@@ -30,7 +30,7 @@ git -C "$benchmark" submodule status
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential cmake ninja-build ffmpeg libxt6 libgl1 libvulkan1
+sudo apt-get install -y git curl build-essential cmake ninja-build ffmpeg libxt6 libgl1 libvulkan1
 source "$(conda info --base)/etc/profile.d/conda.sh"
 unset PYTHONPATH
 conda create -y -n RoboDojo python=3.11
@@ -92,14 +92,13 @@ python -m pip install huggingface_hub==0.36.2
 hf download RoboDojo-Benchmark/RoboDojo --repo-type dataset \
   --revision 7289160159f99f9a65d3dc56921b053e14676326 --include 'Assets/**' \
   --local-dir "$benchmark/.cache/robodojo-snapshot"
-ln -sT .cache/robodojo-snapshot/Assets Assets
-sha256sum --check <<'HASHES'
-76d8bc49dcc99b9711a043ceb2b73b4cd695ba2835a7d87ea397669bf8176814  Assets/ASSET_VERSION.json
-7d8ff4adb75e08ac7c7bdb0f8a0429cd7fedd6c9138a074d9f143c0fb8761ddd  Assets/Eval_Layout/RoboDojo/arx_x5/0/general_pickup_0.json
-HASHES
+if [[ ! -e Assets && ! -L Assets ]]; then
+  ln -sT .cache/robodojo-snapshot/Assets Assets
+fi
+sha256sum --check "$project_root/setup/general-pickup-layouts.sha256"
 python utils/update_embodiment_config_path.py
 bash scripts/robodojo.sh doctor --task general_pickup --skip-policy
 cd "$project_root"
 ```
 
-本次配套资产的 `ASSET_VERSION.json` 为 `2026.12.01`。移动工程后，在 RoboDojo 目录重新执行 `python utils/update_embodiment_config_path.py`，它会把本机路径写入 cuRobo 机器人配置。完成项目首页的模型准备后，按首页命令启动 `2_harness/run_general_pickup.py`。
+本次配套资产的 `ASSET_VERSION.json` 为 `2026.12.01`。校验清单覆盖单轮默认布局与十轮批测的全部布局。实际资产保存在 `.cache/robodojo-snapshot/Assets`，`Assets` 链接指向该目录。移动工程后，在 RoboDojo 目录重新执行 `python utils/update_embodiment_config_path.py`，它会把本机路径写入 cuRobo 机器人配置。完成模型准备后，按 [README](../README.md) 启动单轮或十轮评测。

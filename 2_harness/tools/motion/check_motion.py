@@ -43,7 +43,8 @@ def _plan_grasp(ctx, arm, candidate, label, attempt):
     fingers = {}
     for link in arm.gripper_finger_links:
         world_finger = pose_to_matrix(manager.get_link_pose(arm, link, env_idx_list=[0])[0])
-        fingers[link] = (np.linalg.solve(live_tool, world_finger), *finger_box(task_env.stage, f"{arm_root}/{link}"))
+        fingers[link] = (np.linalg.solve(live_tool, world_finger),
+                         *finger_box(task_env.sim.scene.stage, f"{arm_root}/{link}"))
     table_contacts = start_table_contacts(planner, q, alignment, arm.base_link)
     mounts = fixed_table_mount_spheres(manager, arm, planner, alignment, table_contacts)
     if table_contacts and not mounts:
@@ -141,6 +142,9 @@ def _check_and_store(ctx, phase, arm, candidate_id, attempt):
         record = ctx.candidates[candidate_id]
         object_id = record["object_id"]
         attempt.update(rank=candidate_id, crosswise_error_deg=record["angle_error"])
+        if arm.arm_name not in record["ik_arms"]:
+            choices = "、".join(record["ik_arms"]) or "请使用 generate_grasp_pose 已返回的候选"
+            raise ValueError(f"抓姿 {candidate_id} 未通过 {arm.arm_name} 的双端点 IK 检查。可选：{choices}")
         candidate = record["candidate"]
         if "grip_width_mm" in candidate:
             attempt.update(grip_width_mm=round(candidate["grip_width_mm"], 1),

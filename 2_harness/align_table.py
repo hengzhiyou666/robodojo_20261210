@@ -99,9 +99,9 @@ def run_bottle_episode(deploy_file, *, run_prefix, report_name, variables, enabl
 
 def run_task_episode(
     deploy_file, *, task, run_prefix, report_name, variables, gui=False, quiet=False,
-    enable_scene_queries=False, capture_depth=False, seed=0,
+    enable_scene_queries=False, capture_depth=False, seed=0, run_dir=None, eval_layouts=(),
 ):
-    """Run one designated RoboDojo episode using a temporary XPolicyLab adapter."""
+    """Evaluate through a temporary XPolicyLab adapter and optional fixed layout set."""
     project = Path(__file__).resolve().parents[1]
     benchmark = project / "3_benchmark" / "RoboDojo"
     policy_root = benchmark / "XPolicyLab" / "policy"
@@ -112,9 +112,11 @@ def run_task_episode(
     conda = next((Path(p) for p in conda_paths if p and Path(p).is_file() and os.access(p, os.X_OK)), None)
     if conda is None:
         raise FileNotFoundError("未找到 Conda。请激活 RoboDojo 环境或将 CONDA_EXE 指向 conda 可执行文件。")
-    runs_dir = project / "6_runs"
-    runs_dir.mkdir(exist_ok=True)
-    output = Path(tempfile.mkdtemp(prefix=run_prefix, dir=runs_dir)) / report_name
+    if run_dir is None:
+        runs_dir = project / "6_runs"
+        runs_dir.mkdir(exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix=run_prefix, dir=runs_dir))
+    output = run_dir / report_name
     env.update(
         PATH=f"{conda.parent}{os.pathsep}{env['PATH']}",
         PYTHONPATH=str(project / "2_harness"),
@@ -129,13 +131,23 @@ def run_task_episode(
             shutil.copyfile(policy_root / "demo_policy" / name, policy / name)
         shutil.copyfile(deploy_file, policy / "deploy.py")
         env_cfg_name = "arx_x5"
-        if enable_scene_queries or capture_depth:
+        if enable_scene_queries or capture_depth or eval_layouts:
             import yaml
 
             config_dir = benchmark / "env_cfg"
             env_config = yaml.safe_load((config_dir / "arx_x5.yml").read_text(encoding="utf-8"))
             env_cfg_name = policy.name
             configs = {config_dir / f"{env_cfg_name}.yml": env_config}
+            if eval_layouts:
+                layout_root = benchmark / "Assets" / "Eval_Layout" / "RoboDojo"
+                layout_dir = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="pickup_", dir=layout_root)))
+                seed_dir = layout_dir / str(seed)
+                seed_dir.mkdir()
+                for source in eval_layouts:
+                    (seed_dir / source.name).symlink_to(source.resolve(strict=True))
+                # RoboDojo enumerates every layout in this directory, including
+                # replacements after an unstable reset. Bound that queue here.
+                env_config["config_name"] = layout_dir.name
             if enable_scene_queries:
                 sim_dir = config_dir / "sim"
                 source_sim = sim_dir / f"{env_config['config']['sim']}.yml"
@@ -162,7 +174,8 @@ def run_task_episode(
             "bash", "scripts/robodojo.sh", "eval", "--policy-dir", str(policy), "--task", task,
             "--ckpt", "demo", "--env-cfg", env_cfg_name, "--action-type", "joint",
             "--policy-env", env.get("ROBODOJO_POLICY_ENV", "RoboDojoPolicy"),
-            "--eval-env", env.get("ROBODOJO_SIM_ENV", "RoboDojo"), "--seed", str(seed), "--eval-num", "1",
+            "--eval-env", env.get("ROBODOJO_SIM_ENV", "RoboDojo"), "--seed", str(seed),
+            "--eval-num", str(len(eval_layouts) or 1),
         ]
         if quiet:
             run_with_log(command, benchmark, env, output)

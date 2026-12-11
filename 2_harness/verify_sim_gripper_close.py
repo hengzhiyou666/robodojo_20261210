@@ -189,7 +189,7 @@ def reproduce_close(task_env, approach_path, rgbd_path, run_dir):
         raise ValueError("无法启用 PhysX 接触报告")
     try:
         for path in (*fingers.values(), roots[target]):
-            enable_contact_report(task_env.stage.GetPrimAtPath(path), threshold=0.0, include_colliders=False)
+            enable_contact_report(task_env.sim.scene.stage.GetPrimAtPath(path), threshold=0.0, include_colliders=False)
         print(f"[close] 目标 {target}，有效射线 {votes[target]}/25", flush=True)
         replay = run_approach(task_env, clearance, run_dir / "cam_head_approach.mp4")
         if not replay["passed"]:
