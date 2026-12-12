@@ -52,7 +52,7 @@ def _find_view(ctx, camera, view, name, color, directory):
     return result["sam3_prompt"], items
 
 
-def find_object(ctx, observation_id, name, color=None, *, cameras=None):
+def find_object(ctx, observation_id, name, color=None):
     observation = current_observation(ctx)
     if observation["id"] != observation_id:
         raise ValueError("请先调用 observe 并使用最新的 observation_id")
@@ -60,9 +60,7 @@ def find_object(ctx, observation_id, name, color=None, *, cameras=None):
     directory = observation["directory"]
     output_dir = directory / f"find_{len(list(directory.glob('find_*'))) + 1}"
     output_dir.mkdir()
-    views = {k: v for k, v in observation["views"].items() if cameras is None or k in cameras}
-    if not views:
-        raise ValueError(f"所需视角 {cameras} 不可用，请重新观测")
+    views = observation["views"]
     found, unavailable = {}, {}
     for camera, view in views.items():
         # Keep the existing head mask path for older single-view inspection scripts.

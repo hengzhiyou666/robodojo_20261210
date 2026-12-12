@@ -260,7 +260,6 @@ def rank_candidates(candidates, points, table, gripper_depth, *, arm_options=Non
 def candidate_page(ctx, batch):
     """Show only arm/candidate pairs with a positive IK result for both endpoints."""
     pool = batch["candidates"]
-    scope = batch.get("required_arm") or "双臂"
     while batch["next_index"] < len(pool):
         start = batch["next_index"]
         chunk = pool[start:start + batch["page_size"]]
@@ -281,7 +280,7 @@ def candidate_page(ctx, batch):
                 page.append({**item, "ik_arms": choices})
         batch["next_index"] += len(chunk)
         batch["ik_candidate_count"] += len(page)
-        ctx.log(f"{scope}端点 IK：已检查 {batch['next_index']}/{len(pool)} 个候选，本组有 {len(page)} 个可选")
+        ctx.log(f"双臂端点 IK：已检查 {batch['next_index']}/{len(pool)} 个候选，本组有 {len(page)} 个可选")
         if page:
             remaining = len(pool) - batch["next_index"]
             best = page[0]
@@ -302,7 +301,7 @@ def candidate_page(ctx, batch):
         ctx.pump()
     if batch["ik_candidate_count"]:
         raise ValueError("本次观测的抓姿已检查完，可使用此前返回的候选及其 ik_arms")
-    raise ValueError(f"{scope} 未找到能同时解出预抓和抓取端点 IK 的候选，共检查 {len(pool)} 个。可重新观察并生成候选")
+    raise ValueError(f"双臂均未找到能同时解出预抓和抓取端点 IK 的候选，共检查 {len(pool)} 个。可重新观察并生成候选")
 
 
 def generate_grasp_pose(ctx, object_id):
@@ -340,8 +339,7 @@ def generate_grasp_pose(ctx, object_id):
         arm_models[name] = geometry, np.asarray(base)
 
     center = np.median(points, axis=0)
-    required_arm = measurement.get("required_arm")
-    recommended_arm = required_arm or min(arm_models, key=lambda name: np.linalg.norm(arm_models[name][1][:3] - center))
+    recommended_arm = min(arm_models, key=lambda name: np.linalg.norm(arm_models[name][1][:3] - center))
     alignment = align_table(ctx.task_env, recommended_arm)
     directory = Path(tempfile.mkdtemp(prefix="grasp_", dir=ctx.run_dir))
     alignment_file = directory / "table.json"
@@ -357,11 +355,8 @@ def generate_grasp_pose(ctx, object_id):
     ctx.log(f"GraspGenX：{len(candidates)} 个候选通过桌面筛选，自适应修正 {adjusted} 个")
     depth = ctx.task_env.robot_manager.get_robot_by_arm_name(recommended_arm).gripper_bias
     arm_options = candidate_arm_options(candidates, arm_models, recommended_arm)
-    if required_arm:
-        arm_options = [[required_arm] if required_arm in options else [] for options in arm_options]
-        ctx.log(f"同臂抓取 · 仅检查 {required_arm}，有效视角 {', '.join(views)}")
     in_range = sum(bool(arms) for arms in arm_options)
-    ctx.log(f"几何初筛 · {in_range}/{len(candidates)} 个候选进入抓姿排序")
+    ctx.log(f"双臂几何初筛：{in_range}/{len(candidates)} 个候选进入抓姿排序")
     if not in_range:
         raise ValueError("所有候选的预抓或抓取位置均超出相应机械臂的几何范围，可重新观察并生成候选")
     ranked, shape = rank_candidates(candidates, points, alignment, depth, arm_options=arm_options)
@@ -399,14 +394,9 @@ def generate_grasp_pose(ctx, object_id):
 
     thin_supported = shape and shape["shape"] != "tall" and shape["supported_candidates"]
     batch = {"object_id": object_id, "candidates": summaries, "next_index": 0, "ik_candidate_count": 0,
-             "required_arm": required_arm,
              "views": views, "shape": shape["shape"] if shape else None,
              "page_size": 4 if thin_supported else 8}
     measurement.update(target_label=target_label, initial_target_pose=target_pose, vertices=vertices, grasp_batch=batch)
     ctx.report["grasp_candidates_file"] = str(candidates_file)
     ctx.report["grasp_views"] = views
-    if ctx.report.get("inspection_arm"):
-        wrist = ctx.report["inspection_arm"].replace("_arm", "_wrist")
-        ctx.report["side_view_contributed"] = wrist in views
-        ctx.log(f"生成抓姿采用的视角 · {', '.join(views)}")
     return candidate_page(ctx, batch)

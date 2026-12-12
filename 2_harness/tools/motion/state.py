@@ -15,13 +15,12 @@ GRIPPER_CLOSED_M = 0.0
 @dataclass
 class MotionPlan:
     arm: str
-    object_id: str | None
+    object_id: str
     candidate_id: int | None
     paths: dict[str, tuple[np.ndarray, np.ndarray]]
     steps: int
     target_pose: np.ndarray | None
     completed: int = 0
-    observation_id: str | None = None
 
     @property
     def pending(self):

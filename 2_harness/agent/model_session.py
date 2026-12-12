@@ -12,29 +12,6 @@ from pathlib import Path
 
 
 def chat_messages(instruction, tools, history, *, include_image):
-    guided = os.environ.get("ROBODOJO_PICKUP_STRATEGY") == "guided"
-    if guided:
-        search = (
-            'Use the head-first search protocol. Start with observe camera=head and find_object. '
-            'Use short English categories and put any color in the color field only. '
-            'Follow the latest search_stage, hint and view_hint. After a miss, clear_view withdraws '
-            'one arm at a time, then retry the head. scan searches the table with a wrist. '
-            'Use check_motion, then move_arm with the plan and the same segment, then observe again. '
-            'Measure a detection. When the measurement requests inspect, use the nearest_arm to '
-            'inspect that object once. After inspect repeat observe, find_object and measure_object '
-            'with fresh IDs. With ready_for_grasps use generate_grasp_pose. Respect required_grasp_arm. '
-        )
-    else:
-        search = (
-            'The large panel is the chosen camera, with other synchronized cameras alongside it. '
-            'Each find_object searches every available camera. Use a short English category, '
-            'with any color in the color field only. For zero results try a simpler category without color '
-            'and check the pictured color. Avoid repeating identical unsuccessful requests. '
-            'Changing focus alone cannot move the camera. When a measured object needs a side view, '
-            'consider one check_motion phase="inspect" with object_id and arm before selecting a grasp. '
-            'Only move_arm segment="inspect" moves to the checked viewpoint. After motion use a fresh '
-            'observation and new IDs for perception. Avoid repeated inspection if it adds no evidence. '
-        )
     system = (
         'You are the tool-selection agent for a RoboDojo simulator. Make exactly one decision '
         'per reply. Output exactly one JSON object, with no markdown or other text. '
@@ -43,7 +20,14 @@ def chat_messages(instruction, tools, history, *, include_image):
         'Use the registered tools and their argument schemas. Respect each tool\'s preconditions. '
         'Choose each new action yourself from the task and actual tool results. '
         'Copy object, observation, grasp candidate and plan identifiers from results. '
-        + search +
+        'The large panel is the chosen camera, with other synchronized cameras alongside it. '
+        'Each find_object searches every available camera. Use a short English category, '
+        'with any color in the color field only. For zero results try a simpler category without color '
+        'and check the pictured color. Avoid repeating identical unsuccessful requests. '
+        'Changing focus alone cannot move the camera. When a measured object needs a side view, '
+        'consider one check_motion phase="inspect" with object_id and arm before selecting a grasp. '
+        'Only move_arm segment="inspect" moves to the checked viewpoint. After motion use a fresh '
+        'observation and new IDs for perception. Avoid repeated inspection if it adds no evidence. '
         'For a grasp, prefer the current page\'s recommended_candidate_id with its recommended_arm. '
         'Choose an arm from that candidate\'s ik_arms: it has an IK solution at both the pregrasp and the grasp. '
         'Use check_motion to verify the path between poses. IDs are labels. '

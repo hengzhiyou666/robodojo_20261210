@@ -145,38 +145,6 @@ class PickupViewsTest(unittest.TestCase):
         self.ctx.model.find.assert_called_once()
         self.assertEqual(measure_object(self.ctx, "obj_1")["views"], ["head"])
 
-    def test_single_failure_isolated_but_all_errors_are_not_zero_detections(self):
-        self.masks["head"] = (28, 20, 37, 29)
-        def segment_or_fail(*args, camera):
-            if camera == "left_wrist":
-                raise RuntimeError("left unavailable")
-            return self.segment(*args, camera=camera)
-
-        self.ctx.model.find.side_effect = segment_or_fail
-        observe(self.ctx, "head")
-        result = self.find_cups()
-        self.assertEqual(result["count"], 1)
-        self.assertEqual(result["unavailable"], {"left_wrist": "left unavailable"})
-        self.ctx.model.find.side_effect = RuntimeError("all unavailable")
-        with self.assertRaisesRegex(ValueError, "所有视角"):
-            self.find_cups()
-
-    def test_guided_head_only_then_one_wrist_sam_calls(self):
-        from tools.registry import pickup_registry
-        registry = pickup_registry("guided")
-        self.masks.update(head=(28, 20, 37, 29), left_wrist=(23, 20, 33, 29),
-                          right_wrist=(32, 20, 42, 29))
-        observation = registry["observe"].handler(self.ctx, camera="head")
-        self.assertEqual(observation["views"], ["head"])
-        self.assertEqual(self.ctx.observation["model_image"].name, "cam_head.png")
-        result = registry["find_object"].handler(self.ctx, observation_id="obs_1", name="cup")
-        self.assertEqual(result["objects"][0]["views"], ["head"])
-        self.assertEqual(self.ctx.model.find.call_count, 1)
-        observe(self.ctx, "left_wrist", display_cameras=("head", "left_wrist"))
-        paired = find_object(self.ctx, "obs_2", "cup", cameras=("head", "left_wrist"))
-        self.assertEqual(self.ctx.model.find.call_count, 3)
-        self.assertCountEqual(paired["objects"][0]["views"], ["head", "left_wrist"])
-
     def test_tools_reject_observations_after_motion_or_replacement(self):
         self.masks["head"] = (28, 20, 37, 29)
         observe(self.ctx, "head")

@@ -5,10 +5,6 @@ from PIL import Image, ImageDraw, ImageFont
 from pickup_capture import PICKUP_CAMERAS, capture_camera_rgbd
 
 
-class MissingSearchView(ValueError):
-    """No calibrated image from the currently requested camera."""
-
-
 def _physics_steps(ctx):
     return ctx.playback.steps if ctx.playback is not None else 0
 
@@ -41,7 +37,7 @@ def preview(images, primary, output):
     return output
 
 
-def observe(ctx, camera, *, display_cameras=None):
+def observe(ctx, camera):
     if camera not in PICKUP_CAMERAS:
         raise ValueError(f"可用相机为 {', '.join(PICKUP_CAMERAS)}")
 
@@ -64,11 +60,8 @@ def observe(ctx, camera, *, display_cameras=None):
         views[name] = {"image": directory / f"cam_{name}.png", "rgbd": rgbd}
     if not views:
         raise ValueError(f"所有相机均无可用 RGB-D 观测 · {errors}")
-    shown = {k: v["image"] for k, v in views.items() if display_cameras is None or k in display_cameras}
-    if not shown:
-        raise MissingSearchView(f"当前策略所需的相机不可用 · {errors}")
-    primary = camera if camera in shown else next(iter(shown))
-    image = preview(shown, primary, directory / "views.png")
+    primary = camera if camera in views else next(iter(views))
+    image = preview({k: v["image"] for k, v in views.items()}, primary, directory / "views.png")
     height, width = frame["vision"][f"cam_{primary}"]["color"].shape[:2]
     ctx.observation = {
         "id": observation_id,
@@ -80,7 +73,7 @@ def observe(ctx, camera, *, display_cameras=None):
         "physics_steps": _physics_steps(ctx),
     }
     ctx.log(f"observe 获取 {len(views)} 路 RGB-D · {', '.join(views)} · 主视角 {primary}")
-    result = {"observation_id": observation_id, "camera": primary, "views": list(shown),
+    result = {"observation_id": observation_id, "camera": primary, "views": list(views),
               "width": width, "height": height}
     if errors:
         result["unavailable"] = errors

@@ -43,7 +43,6 @@ class PickupContext:
     scene_query: object
     roots: dict
     project: Path = PROJECT
-    strategy: str = "multiview"
     required_lift_m: float = 0.10
     lift_height_m: float = 0.115
     observation: dict | None = None
@@ -121,15 +120,12 @@ def run_episode(task_env, run_dir, report):
         raise ValueError("当前仿真没有启用 PhysX 场景查询")
 
     model = ModelSession(PROJECT, run_dir, lambda: ctx.pump())
-    strategy = os.environ.get("ROBODOJO_PICKUP_STRATEGY", "multiview")
-    ctx = PickupContext(task_env, run_dir, instruction, report, model, query, roots, strategy=strategy)
-    report.update(strategy=strategy, max_turns=36)
-    log(f"观察策略 · {strategy}")
+    ctx = PickupContext(task_env, run_dir, instruction, report, model, query, roots)
     report["planning_attempts"] = ctx.motion_attempts
     try:
         with model:
             log("Qwen 读取任务，开始逐轮选择工具")
-            result = run_tool_loop(ctx, pickup_registry(strategy), max_turns=report["max_turns"])
+            result = run_tool_loop(ctx, pickup_registry())
         report.update(passed=ctx.passed, qwen_turns=result["turns"], qwen_summary=result["summary"])
     finally:
         finalize_video(ctx)
@@ -187,16 +183,13 @@ def require_runtime(parser):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--strategy", choices=("multiview", "guided"), default="multiview",
-                        help="multiview 同步多视角，guided 主摄优先和同臂侧拍")
     parser.add_argument("--seed", type=int, default=0, help="官方布局组，十轮批次使用 1")
     parser.add_argument("--layout", type=int, help="仅评测该编号的布局，例如 --seed 1 --layout 8")
     parser.add_argument("--headless", action="store_true", help="只录制画面，省略 Isaac Sim 窗口")
     parser.add_argument("--verbose", action="store_true", help="终端同时显示仿真的原始日志")
     args = parser.parse_args()
     layouts = ()
-    variables = {"ROBODOJO_PICKUP_GUI": "0" if args.headless else "1",
-                 "ROBODOJO_PICKUP_STRATEGY": args.strategy}
+    variables = {"ROBODOJO_PICKUP_GUI": "0" if args.headless else "1"}
     if args.layout is not None:
         path = (PROJECT / "3_benchmark/RoboDojo/Assets/Eval_Layout/RoboDojo/arx_x5" /
                 str(args.seed) / f"general_pickup_{args.layout}.json")

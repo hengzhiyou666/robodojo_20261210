@@ -1,7 +1,6 @@
 """Run ten General Pickup layouts in one Isaac Sim session."""
 
 import argparse
-from hashlib import sha256
 import json
 import math
 from pathlib import Path
@@ -28,7 +27,6 @@ def load_cases(layout_dir):
         if len(position) != 3 or not all(map(math.isfinite, position)):
             raise ValueError(f"布局 {index} 的目标位置无效")
         cases.append({"round": index + 1, "layout": index, "target": target["category"],
-                      "layout_file": path.name, "layout_sha256": sha256(path.read_bytes()).hexdigest(),
                       "initial_xyz_m": position})
     if len({case["target"] for case in cases}) != ROUND_COUNT:
         raise ValueError("当前资产中这十个布局的目标类别有重复")
@@ -78,8 +76,6 @@ def print_summary(summary, path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--strategy", choices=("multiview", "guided"), default="multiview")
-    parser.add_argument("--output-dir", type=Path, help="空目录或新建报告目录")
     parser.add_argument("--list", action="store_true", help="预览十轮目标和位置，无需启动仿真")
     parser.add_argument("--headless", action="store_true", help="只录制画面，省略 Isaac Sim 窗口")
     parser.add_argument("--verbose", action="store_true", help="终端同时显示仿真的原始日志")
@@ -99,17 +95,11 @@ def main():
     require_runtime(parser)
     runs_dir = PROJECT / "6_runs"
     runs_dir.mkdir(exist_ok=True)
-    if args.output_dir:
-        run_dir = args.output_dir.expanduser().resolve()
-        run_dir.mkdir(parents=True, exist_ok=True)
-        if any(run_dir.iterdir()):
-            parser.error(f"报告目录非空，已保留原有文件 · {run_dir}")
-    else:
-        run_dir = Path(tempfile.mkdtemp(prefix="robodojo_pickup_batch_", dir=runs_dir))
+    run_dir = Path(tempfile.mkdtemp(prefix="robodojo_pickup_batch_", dir=runs_dir))
     plan = run_dir / "plan.json"
-    plan.write_text(json.dumps({"seed": EVAL_SEED, "strategy": args.strategy, "rounds": cases}, ensure_ascii=False, indent=2) + "\n",
+    plan.write_text(json.dumps({"seed": EVAL_SEED, "rounds": cases}, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8")
-    log(f"General Pickup · {args.strategy} · {len(cases)} 轮 · 官方布局组 {EVAL_SEED} · {run_dir}")
+    log(f"General Pickup · {len(cases)} 轮 · 官方布局组 {EVAL_SEED} · {run_dir}")
     started = time.monotonic()
     error = None
     interrupted = False
@@ -117,8 +107,7 @@ def main():
         run_task_episode(
             Path(__file__).with_name("run_general_pickup.py"), task="general_pickup",
             run_prefix="robodojo_pickup_batch_", report_name=plan.name, run_dir=run_dir, eval_layouts=layouts,
-            variables={"ROBODOJO_PICKUP_BATCH_SIZE": str(len(cases)), "ROBODOJO_PICKUP_GUI": str(int(not args.headless)),
-                       "ROBODOJO_PICKUP_STRATEGY": args.strategy},
+            variables={"ROBODOJO_PICKUP_BATCH_SIZE": str(len(cases)), "ROBODOJO_PICKUP_GUI": str(int(not args.headless))},
             gui=not args.headless, quiet=not args.verbose, enable_scene_queries=True, capture_depth=True, seed=EVAL_SEED,
         )
     except KeyboardInterrupt:
@@ -130,7 +119,6 @@ def main():
     if error:
         log(error)
     summary = summarize(run_dir, cases, time.monotonic() - started, error)
-    summary["strategy"] = args.strategy
     path = run_dir / "summary.json"
     path.write_text(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print_summary(summary, path)
