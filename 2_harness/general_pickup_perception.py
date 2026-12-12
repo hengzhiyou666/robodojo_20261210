@@ -30,7 +30,7 @@ def measure_target(image, mask_path, rgbd_path, object_id):
         raise ValueError("相机内参或外参含非有限值")
     fx, fy = intrinsics[0, 0], intrinsics[1, 1]
     if fx <= 0 or not np.isclose(fx, fy):
-        raise ValueError("需要方形像素校正后的 cam_head 内参")
+        raise ValueError("需要方形像素校正后的相机内参")
 
     rows, cols = np.nonzero(mask & np.isfinite(depth) & (depth > 0))
     if not rows.size:

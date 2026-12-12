@@ -5,31 +5,28 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from align_table import align_table
 from check_motion import load_candidates
 from check_scene_clearance import collect_hits, under
 from verify_sim_lift import bottle_pose
+from tools.perception.measure_object import save_cloud
 
 from .pose_ik import endpoint_ik_mask
 from .reach import candidate_arm_options, read_arm_geometry
 
 
-def verify_observation_target(ctx, cloud_path, rgbd_path):
-    """Use local simulation geometry to confirm which object the cloud represents."""
+def _view_hits(ctx, points, rgbd_path):
+    """Cast each ray from the optical center that actually recorded the point."""
     import carb
 
     query = ctx.scene_query
-    table = ctx.task_env.scene_manager._tables[0]
-    center = table.get_world_pose()[0]
-    nearby = collect_hits(query.overlap_sphere, 2.0, carb.Float3(*map(float, center)))
-    if any(not any(under(path, root) for pair in nearby for path in pair) for root in ctx.roots.values()):
-        raise ValueError("PhysX 对照查询未命中桌面或目标")
-
     with np.load(rgbd_path, allow_pickle=False) as observations:
         origin = np.linalg.inv(observations["world_to_camera_optical"])[:3, 3]
-    points = np.asarray(json.loads(cloud_path.read_text(encoding="utf-8"))["pc"], dtype=float)
     if points.ndim != 2 or points.shape[1] != 3 or len(points) < 12 or not np.isfinite(points).all():
         raise ValueError("目标点云有效点不足")
 
@@ -44,10 +41,34 @@ def verify_observation_target(ctx, cloud_path, rgbd_path):
         if (hit.get("hit") and abs(float(hit["distance"]) - distance) <= 0.020
                 and (under(hit["collision"], target_root) or under(hit["rigidBody"], target_root))):
             hits += 1
-    if hits < 12:
-        raise ValueError(f"识别结果与本回合的验收目标未对齐，命中 {hits}/25 条射线")
-    ctx.log(f"目标复核 · {hits}/25 条射线命中")
-    return points
+    return hits
+
+
+def verify_observation_target(ctx, object_id, cloud_path):
+    """Keep the local PhysX guard on each contributing view, before planning."""
+    import carb
+
+    center = ctx.task_env.scene_manager._tables[0].get_world_pose()[0]
+    nearby = collect_hits(ctx.scene_query.overlap_sphere, 2.0, carb.Float3(*map(float, center)))
+    if any(not any(under(path, root) for pair in nearby for path in pair) for root in ctx.roots.values()):
+        raise ValueError("PhysX 对照查询未命中桌面或目标")
+
+    detection = ctx.detections[object_id]
+    sources = detection["sources"]
+    valid = {}
+    for camera, source in sources.items():
+        hits = _view_hits(ctx, source["cloud"][0], source["rgbd"])
+        if hits >= 12:
+            valid[camera] = source
+        ctx.log(f"目标复核 · {camera} 命中 {hits}/25 条射线" + ("，跳过此视角" if hits < 12 else ""))
+    if not valid:
+        raise ValueError("全部视角均未通过目标复核，请核对目标编号或重新观测")
+    if len(valid) < len(sources):
+        cloud_path = cloud_path.with_name("verified_cloud.json")
+        points = save_cloud(cloud_path, detection, valid)
+    else:
+        points = np.asarray(json.loads(cloud_path.read_text(encoding="utf-8"))["pc"], dtype=float)
+    return points, cloud_path, list(valid)
 
 
 def _footprint_center(xy):
@@ -74,8 +95,106 @@ def _pinch_geometry(surface, wrist, heading, grip_center, footprint_center):
     return {"grip_width_mm": width, "center_offset_mm": distance}
 
 
+def _visible_surface_normals(surface):
+    """Estimate unoriented contact normals from observed neighborhoods."""
+    # Merge overlapping RGB-D samples, so a densely sampled view cannot
+    # dominate either the normal fit or the amount of contact support.
+    _, index, counts = np.unique(np.floor(surface / 0.0025).astype(int), axis=0,
+                                 return_inverse=True, return_counts=True)
+    points = np.zeros((len(counts), 3))
+    np.add.at(points, index, surface)
+    points /= counts[:, None]
+    distances, indices = cKDTree(points).query(points, k=12, distance_upper_bound=0.009)
+    valid = np.isfinite(distances)
+    neighbors = points[np.minimum(indices, len(points) - 1)]
+    count = valid.sum(axis=1)
+    centroid = (neighbors * valid[..., None]).sum(axis=1) / count[:, None]
+    local = (neighbors - centroid[:, None, :]) * valid[..., None]
+    variances, axes = np.linalg.eigh(local.transpose(0, 2, 1) @ local)
+    stable = (count >= 6) & (variances[:, 1] > 1e-6) & (variances[:, 0] <= 0.45 * variances[:, 1])
+    return points, np.where(stable[:, None], axes[:, :, 0], 0.0)
+
+
+def _opposed_contact_support(points, normals, wrist, heading):
+    """Return the width and amount of observed contact across the two jaw pads."""
+    local = (points - wrist) @ heading
+    x, y, z = local.T
+    pad = (np.abs(z) <= 0.008) & (x >= 0.090) & (x <= 0.1581)
+    if pad.sum() < 8:
+        return None
+    low, high = np.quantile(y[pad], [0.05, 0.95])
+    if not (-0.0425 <= low <= -0.002 and 0.002 <= high <= 0.0425):
+        return None
+
+    # Faces roughly facing the jaws count as evidence. A horizontal patch
+    # crossing the closing axis is insufficient on its own.
+    facing = pad & (np.abs(normals @ heading[:, 1]) >= 0.5)
+    left = facing & (y < 0) & (y <= low + 0.005)
+    right = facing & (y > 0) & (y >= high - 0.005)
+    if min(left.sum(), right.sum()) < 2:
+        return None
+    left_xz = local[left][:, [0, 2]]
+    right_xz = local[right][:, [0, 2]]
+    separation, right_index = cKDTree(right_xz).query(left_xz)
+    paired = separation <= 0.006
+    if paired.sum() < 2:
+        return None
+
+    # Require a local observed surface connecting the two contact patches.
+    # A gap between unrelated patches must not imply material between them.
+    nearby = ((np.abs(z) <= 0.019) & (x >= 0.085) & (x <= 0.1631)
+              & (y >= low - 0.006) & (y <= high + 0.006))
+    edges = cKDTree(local[nearby]).query_pairs(0.0055, output_type="ndarray")
+    nearby_count = int(nearby.sum())
+    graph = coo_matrix((np.ones(len(edges)), edges.T), shape=(nearby_count, nearby_count))
+    _, labels = connected_components(graph, directed=False)
+    component = np.full(len(points), -1)
+    component[nearby] = labels
+    paired &= component[left] == component[right][right_index]
+    midpoints = (left_xz[paired] + right_xz[right_index[paired]]) / 2
+    contact_cells = np.unique(np.floor(midpoints / 0.004).astype(int), axis=0)
+    if len(contact_cells) < 2:
+        return None
+    return float((high - low) * 1000), len(contact_cells)
+
+
+def _rank_taller_grasps(indexed, surface, table_pose, tabletop_frame, gripper_depth):
+    observed, normals = _visible_surface_normals(surface)
+    footprint_center = _footprint_center(observed[:, :2])
+    bottom, top = np.quantile(observed[:, 2], [0.025, 0.975])
+    height = top - bottom
+    preferred = []
+    fallback = []
+    for rank, candidate in indexed:
+        pose = np.asarray(candidate["grasp_pose"], dtype=float)
+        heading = tabletop_frame.T @ Rotation.from_quat(np.roll(pose[3:], -1)).as_matrix()
+        wrist = (pose[:3] - table_pose[:3]) @ tabletop_frame
+        # Strongly vertical closing directions often pinch a rim from the top.
+        contacts = (_opposed_contact_support(observed, normals, wrist, heading)
+                    if height > 0 and abs(heading[2, 1]) <= 0.55 else None)
+        if contacts is None:
+            fallback.append((rank, candidate, None))
+            continue
+        width, pairs = contacts
+        grip_center = wrist + gripper_depth * heading[:, 0]
+        fraction = float((grip_center[2] - bottom) / height)
+        center_offset = float(np.linalg.norm(grip_center[:2] - footprint_center) * 1000)
+        # Compare centre offset, width, and vertical distance from mid-height
+        # in millimetres. A central-height grasp takes precedence over a rim.
+        height_offset = abs(fraction - 0.5) * height * 1000
+        cost = center_offset + width + 0.6 * height_offset
+        key = (not 0.2 <= fraction <= 0.8, round(cost), -candidate["score"], rank)
+        metrics = {"grip_width_mm": width, "center_offset_mm": center_offset,
+                   "grasp_height_fraction": float(np.clip(fraction, 0, 1)),
+                   "contact_pair_count": pairs}
+        preferred.append((key, rank, {**candidate, **metrics}, None))
+    ranked = [(rank, candidate, error) for _, rank, candidate, error in sorted(preferred)]
+    shape = {"shape": "tall", "height_m": float(height), "supported_candidates": len(preferred)}
+    return ranked + fallback, shape
+
+
 def rank_candidates(candidates, points, table, gripper_depth, *, arm_options=None):
-    """Rank thin-object top grasps by visible pinch width and horizontal balance."""
+    """Rank grasps by measured support in the tabletop frame."""
     indexed = [(i, c) for i, c in enumerate(candidates, 1) if arm_options is None or arm_options[i - 1]]
     generic = [(i, c, None) for i, c in indexed]
     table_pose = np.asarray(table["table_pose_world"], dtype=float)
@@ -91,8 +210,10 @@ def rank_candidates(candidates, points, table, gripper_depth, *, arm_options=Non
     _, spread, axes = np.linalg.svd(xy, full_matrices=False)
     major_span, minor_span = np.ptp(np.quantile(xy @ axes.T, [0.05, 0.95], axis=0), axis=0)
     thickness = float(np.quantile(surface[:, 2], 0.95) - height)
-    if minor_span <= 0 or minor_span < 2 * thickness:
+    if minor_span <= 0:
         return generic, None
+    if minor_span < 2 * thickness:
+        return _rank_taller_grasps(indexed, surface, table_pose, tabletop_frame, gripper_depth)
     elongated = spread[0] >= 2 * spread[1] and major_span > 0
     footprint_center = _footprint_center(surface[:, :2])
     preferences = []
@@ -168,8 +289,12 @@ def candidate_page(ctx, batch):
             detail = ""
             if "grip_width_mm" in best:
                 detail = f"，预计夹持宽 {best['grip_width_mm']} mm，距可见轮廓中心 {best['center_offset_mm']} mm"
+            if "contact_pair_count" in best:
+                detail += (f"，位于可见高度的 {best['grasp_height_fraction']:.0%}，"
+                           f"匹配到 {best['contact_pair_count']} 处双侧接触区域")
             ctx.log(f"推荐{arm_label}使用抓姿 {best['candidate_id']}，预抓和抓取位置均有逆解{detail}")
-            return {"object_id": batch["object_id"], "recommended_arm": arm,
+            return {"object_id": batch["object_id"], "grasp_views": batch.get("views", []),
+                    "recommended_arm": arm,
                     "recommended_candidate_id": best["candidate_id"], "candidate_count": batch["ik_candidate_count"],
                     "ranked_candidate_count": len(pool), "remaining_unchecked_count": remaining,
                     "remaining_candidate_count": remaining, "candidates": page}
@@ -190,7 +315,7 @@ def generate_grasp_pose(ctx, object_id):
     if "grasp_batch" in measurement:
         return candidate_page(ctx, measurement["grasp_batch"])
 
-    points = verify_observation_target(ctx, measurement["cloud_path"], measurement["rgbd_path"])
+    points, cloud_path, views = verify_observation_target(ctx, object_id, measurement["cloud_path"])
     layout = ctx.task_env.scene_manager.layout_manager
     target_label = "target"
     target = layout.get_scene_object(0, layout.get_instance_name(0, target_label))
@@ -222,7 +347,7 @@ def generate_grasp_pose(ctx, object_id):
                               encoding="utf-8")
     candidates_file = directory / "grasp_candidates.json"
     ctx.run_worker((ctx.project / "5_references/GraspGenX/.venv/bin/python",
-                    ctx.project / "2_harness/generate_grasp_pose.py", "--point-cloud", measurement["cloud_path"],
+                    ctx.project / "2_harness/generate_grasp_pose.py", "--point-cloud", cloud_path,
                     "--output", candidates_file, "--planner", "graspmoe", "--table-alignment", alignment_file,
                     "--adjust-tabletop"))
     candidates = load_candidates(candidates_file)
@@ -237,8 +362,12 @@ def generate_grasp_pose(ctx, object_id):
     ranked, shape = rank_candidates(candidates, points, alignment, depth, arm_options=arm_options)
     if shape:
         ctx.report["grasp_geometry"] = shape
-        ctx.log(f"抓姿排序：优先检查 {shape['top_grasp_candidates']} 个薄件顶抓候选，"
-                f"其中 {shape['supported_candidates']} 个可估计局部夹持宽度")
+        if shape["shape"] == "tall":
+            ctx.log(f"抓姿排序：{shape['supported_candidates']} 个候选有可观测的双侧局部支撑，"
+                    "优先考虑靠近中段和中心的窄抓姿")
+        else:
+            ctx.log(f"抓姿排序：优先检查 {shape['top_grasp_candidates']} 个薄件顶抓候选，"
+                    f"其中 {shape['supported_candidates']} 个可估计局部夹持宽度")
 
     summaries = []
     offset = max(ctx.candidates, default=0)
@@ -256,12 +385,18 @@ def generate_grasp_pose(ctx, object_id):
         if "grip_width_mm" in candidate:
             summary.update(grip_width_mm=round(candidate["grip_width_mm"], 1),
                            center_offset_mm=round(candidate["center_offset_mm"], 1))
+        if "contact_pair_count" in candidate:
+            summary.update(grasp_height_fraction=round(candidate["grasp_height_fraction"], 2),
+                           contact_pair_count=candidate["contact_pair_count"])
         if angle_error is not None:
             summary["crosswise_error_deg"] = round(angle_error, 1)
         summaries.append(summary)
 
+    thin_supported = shape and shape["shape"] != "tall" and shape["supported_candidates"]
     batch = {"object_id": object_id, "candidates": summaries, "next_index": 0, "ik_candidate_count": 0,
-             "page_size": 4 if shape and shape["supported_candidates"] else 8}
+             "views": views, "shape": shape["shape"] if shape else None,
+             "page_size": 4 if thin_supported else 8}
     measurement.update(target_label=target_label, initial_target_pose=target_pose, vertices=vertices, grasp_batch=batch)
     ctx.report["grasp_candidates_file"] = str(candidates_file)
+    ctx.report["grasp_views"] = views
     return candidate_page(ctx, batch)

@@ -6,12 +6,12 @@ Qwen 每轮选择一个工具并填写参数。Harness 校验参数，执行工�
 
 | 工具 | 在本项目中做什么 |
 | --- | --- |
-| `observe` | 从头部相机采集同一帧的 RGB、深度和标定参数 |
-| `find_object` | SAM3 按名称和颜色提示生成实例掩码、编号和检测框 |
-| `measure_object` | 用实例掩码与深度恢复世界坐标系下的目标点云 |
-| `generate_grasp_pose` | GraspGenX 提供候选。Harness 复核桌面间隙，列出在预抓和抓取两个位姿均有逆解的机械臂。薄件优先考虑窄且靠近可见轮廓中心的抓姿 |
-| `check_motion` | 用 cuRobo 和本回合的场景碰撞模型检查预抓取、接近或持物抬升轨迹 |
-| `move_arm` | 执行 Qwen 指定的已检查轨迹段，抬升后检查物体的实际高度 |
+| `observe` | 同步采集头部及左右腕的 RGB、深度和当前标定参数。Qwen 选择主画面 |
+| `find_object` | SAM3 分别处理各路原图，利用深度关联不同视角中的同一目标，保留各自的掩码和检测框 |
+| `measure_object` | 将匹配的点云转换到世界坐标系后融合，报告参与测量的相机和有效点数 |
+| `generate_grasp_pose` | GraspGenX 提供候选。Harness 复核桌面间隙及双臂可达性。薄件偏好窄且靠近轮廓中心的抓姿，较高物体优先考虑观察到双侧支撑的中段 |
+| `check_motion` | 用 cuRobo 和当前场景碰撞模型检查腕部观察、预抓取、接近或持物抬升轨迹 |
+| `move_arm` | 执行 Qwen 指定的已检查轨迹段。观察动作保持张爪，抬升后检查实际高度 |
 | `control_gripper` | 张开或闭合指定机械臂的夹爪 |
 
 ## 从新机器复现
@@ -48,6 +48,21 @@ env -u PYTHONPATH conda run --no-capture-output -n RoboDojo \
 
 桌面会话下会打开 Isaac Sim 并显示头部相机。无界面运行时在命令末尾加 `--headless`，同样保存视频。终端逐轮显示 Qwen 选中的工具、模型耗时、Harness 执行结果和工具耗时。
 
+### 单独复测奖杯和腕部补看
+
+第 1 组布局 8 对应十轮测试中的第 9 轮。只加载这一份官方布局，保持物体原始位置。
+
+```bash
+env -u PYTHONPATH conda run --no-capture-output -n RoboDojo \
+  python -u 2_harness/run_general_pickup.py --seed 1 --layout 8
+```
+
+`observe` 的 `camera` 可选 `head`、`left_wrist`、`right_wrist`，只改变主画面。每次采集使用同一物理步的所有可用 RGB-D 图像。腕部缺少标定或深度时，日志会说明跳过了哪个机位。两个机位的实例归属有歧义时保留独立编号。融合使用 3 mm 体素，生成抓姿前逐相机从真实光心做本地 PhysX 射线复核。
+
+若只有头部看到目标，Qwen 可在测量后选择 `check_motion` 的 `inspect` 阶段，提供 `arm` 和 `object_id`。Harness 按腕部标定尝试从侧面看向物体中段，检查关节、桌面和场景碰撞。只有 Qwen 再选择 `move_arm` 执行该计划的 `inspect` 段才会移动。移动后需重新观测、识别、测量，再使用新编号生成抓姿。能投影进画幅的观察位仍可能有遮挡，能否补到有效点以本次测量为准。
+
+每次采集在当前回合的 `observations/obs_*/` 保存各路 `cam_*.png` 及 `cam_*_rgbd.npz`。多路可用时，`views.png` 是 Qwen 看到的拼图，`find_*/detections.png` 是有检测时的标注图。查看 `measurements/obj_*/target_cloud.json` 的 `views` 可确认哪些相机补到了点，`pickup.json` 中的 `grasp_views` 记录最近一批抓姿实际采用的相机。抓取结果以 RoboDojo 判分为准。
+
 ### 连续测试十轮
 
 ```bash
@@ -59,17 +74,17 @@ env -u PYTHONPATH conda run --no-capture-output -n RoboDojo \
 
 批次输出位于 `6_runs/robodojo_pickup_batch_*/`。每轮的 `round_XX/pickup.json` 和 `tool_trace.jsonl` 单独保存，开始运动的回合会录制 `cam_head.mp4`。最终的 `summary.json` 列出每轮的结果、实际运动的机械臂和实测最低抬升高度。仿真在策略开始前跳过的布局会标为无回合报告。如果有回合未通过或缺少报告，程序写完汇总并以状态码 1 退出。
 
-2026-12-11 本机完成一次十轮实测，**通过 5/10**。右臂抓起耳机、鼠标和打蛋器，左臂抓起充电宝和海螺。通过回合在保持期间的最低抬升为 114.9–121.5 mm。运行结果以本次生成的 `summary.json` 为准，模型采样和运行环境会影响抓姿及成功率。
+2026-12-11 本机的头部单视角版本完成一次十轮实测，**通过 5/10**。右臂抓起耳机、鼠标和打蛋器，左臂抓起充电宝和海螺。通过回合在保持期间的最低抬升为 114.9–121.5 mm。多视角版本需要重新评测，结果以本次生成的 `summary.json` 为准。
 
 ## 验收和输出
 
 成功时终端输出 `PASS · General Pickup`。检查新生成的 `6_runs/robodojo_pickup_*/pickup.json`，其中 `passed` 和 `robodojo_success` 应为 `true`，`minimum_hold_rise_m` 应大于 `0.10`。同目录的 `tool_trace.jsonl` 记录每轮请求、返回值和耗时，`cam_head.mp4` 保存实际相机回放，`simulator.log` 保存完整仿真日志。
 
-本机在这一布局连续两次通过，两次保持期间最低抬升均约 **115.0 mm**。候选编号和 Qwen 轮数会随采样与运行环境变化，复验以物体高度和本回合判分为准。
+头部单视角版本在默认剪刀布局连续两次通过，两次保持期间最低抬升均约 **115.0 mm**。候选编号和 Qwen 轮数会随采样与运行环境变化，复验以物体高度和本回合判分为准。
 
 ## 快速检查核心逻辑
 
-可在普通 Python 3.11 环境中验证工具协议、薄物体抓姿排序、左右臂可达性筛选和抬升终点。这些自检可以在下载模型和启动 Isaac Sim 前运行。
+可在普通 Python 3.11 环境中验证工具协议、多视角匹配与融合、腕部观察机位、抓姿排序、左右臂可达性筛选和抬升终点。这些自检可以在下载模型和启动 Isaac Sim 前运行。
 
 ```bash
 python -m pip install numpy==1.26.0 scipy==1.15.3 Pillow==11.3.0 PyYAML==6.0.2

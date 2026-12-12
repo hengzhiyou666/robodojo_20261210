@@ -20,12 +20,21 @@ def chat_messages(instruction, tools, history, *, include_image):
         'Use the registered tools and their argument schemas. Respect each tool\'s preconditions. '
         'Choose each new action yourself from the task and actual tool results. '
         'Copy object, observation, grasp candidate and plan identifiers from results. '
-        'For object searches, use an English category and the stated English color if any. '
+        'The large panel is the chosen camera, with other synchronized cameras alongside it. '
+        'Each find_object searches every available camera. Use a short English category, '
+        'with any color in the color field only. For zero results try a simpler category without color '
+        'and check the pictured color. Avoid repeating identical unsuccessful requests. '
+        'Changing focus alone cannot move the camera. When a measured object needs a side view, '
+        'consider one check_motion phase="inspect" with object_id and arm before selecting a grasp. '
+        'Only move_arm segment="inspect" moves to the checked viewpoint. After motion use a fresh '
+        'observation and new IDs for perception. Avoid repeated inspection if it adds no evidence. '
         'For a grasp, prefer the current page\'s recommended_candidate_id with its recommended_arm. '
         'Choose an arm from that candidate\'s ik_arms: it has an IK solution at both the pregrasp and the grasp. '
         'Use check_motion to verify the path between poses. IDs are labels. '
         'For thin parts grip_width_mm estimates the width between the jaws and center_offset_mm is distance '
-        'to the visible footprint center. Prefer a narrow, well-centered pinch; score is a secondary signal. '
+        'to the visible footprint center. Prefer a narrow, well-centered pinch. '
+        'For tall objects prefer supported middle sections (grasp_height_fraction near 0.5) '
+        'to a high, off-center rim. contact_pair_count measures geometric support, not force. '
         'If a grasp plan fails, try another untried candidate and arm combination from the results. '
         'Each motion invocation executes one checked segment. Use the segment and plan identifier '
         'returned by the planner. Gripper and arm movements are separate actions. '
@@ -140,10 +149,10 @@ class ModelSession:
             image_path=str(Path(image_path).resolve()) if image_path is not None else None,
         )
 
-    def find(self, image_path, name, color, output_dir):
+    def find(self, image_path, name, color, output_dir, *, camera="head"):
         return self._request(
             "find", image_path=str(Path(image_path).resolve()), name=name, color=color,
-            output_dir=str(Path(output_dir).resolve()),
+            output_dir=str(Path(output_dir).resolve()), camera=camera,
         )
 
 
@@ -174,7 +183,7 @@ class _ModelWorker:
         messages = chat_messages(instruction, tools, history, include_image=image is not None)
         return generate(*self.qwen, messages, image=image)
 
-    def find(self, image_path, name, color, output_dir):
+    def find(self, image_path, name, color, output_dir, camera="head"):
         import torch
         from PIL import Image
         from find_object_demo import find_object, load_sam3
@@ -185,7 +194,7 @@ class _ModelWorker:
         output_dir.mkdir(parents=True, exist_ok=True)
         with Image.open(image_path) as source:
             image = source.convert("RGB")
-        result = find_object(image, {"camera": "head", "name": name, "color": color}, output_dir, sam3=self.sam3)
+        result = find_object(image, {"camera": camera, "name": name, "color": color}, output_dir, sam3=self.sam3)
         torch.cuda.empty_cache()
         return result
 

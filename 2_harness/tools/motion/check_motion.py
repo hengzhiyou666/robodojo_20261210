@@ -1,4 +1,6 @@
-"""Plan and validate the grasp or lift requested by Qwen without advancing physics."""
+"""Plan and validate one inspection, grasp or lift without advancing physics."""
+
+import json
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -8,6 +10,7 @@ from check_motion import (fixed_table_mount_spheres, plan_segment, recheck_segme
                           start_table_contacts, temporarily_mask_mount_spheres)
 from check_scene_clearance import finger_box, first_overlap, path_geometry
 from verify_sim_lift import LiftPathError, bottle_pose, plan_lift
+from tools.perception.observe import current_observation
 
 from .state import (GRIPPER_CLOSED_M, MotionPlan, commanded_aperture, get_arm,
                     get_target, physics_steps)
@@ -28,7 +31,7 @@ def _arm_root(task_env, arm):
     return f"{env_prefix}/robot{index}"
 
 
-def _plan_grasp(ctx, arm, candidate, label, attempt):
+def _plan_open_paths(ctx, arm, goals, attempt, label=None):
     from utils.transformer import pose_to_matrix
 
     task_env = ctx.task_env
@@ -52,10 +55,10 @@ def _plan_grasp(ctx, arm, candidate, label, attempt):
 
     validator = _collision_checker(planner)
     paths = {}
-    for segment_name, pose_field in (("pregrasp", "pregrasp_pose"), ("approach", "grasp_pose")):
+    for segment_name, goal in goals:
         attempt["stage"] = segment_name
         with temporarily_mask_mount_spheres(planner.motion_planner, mounts):
-            segment = plan_segment(planner, q, candidate[pose_field], base_pose)
+            segment = plan_segment(planner, q, goal, base_pose)
         segment = recheck_segment(segment, planner, validator, alignment, mounts)
         if segment["status"] != "success":
             raise ValueError(f"{segment_name} 轨迹检查失败：{segment['reason']}")
@@ -65,7 +68,7 @@ def _plan_grasp(ctx, arm, candidate, label, attempt):
         if len(positions) < 2:
             raise ValueError(f"{segment_name} 未产生有效轨迹")
         spheres, poses, links = path_geometry(planner, arm, positions, base)
-        allowed = () if segment_name == "pregrasp" else {(link, label) for link in fingers}
+        allowed = {(link, label) for link in fingers} if segment_name == "approach" else ()
         hit = first_overlap(ctx.scene_query, spheres, links, poses, fingers, ctx.roots,
                             arm_root, arm.base_link, allowed)
         if hit["hits"]:
@@ -79,6 +82,47 @@ def _plan_grasp(ctx, arm, candidate, label, attempt):
         paths[segment_name] = positions, velocities
         q = positions[-1]
     return paths
+
+
+def _plan_inspection(ctx, arm, object_id, attempt):
+    from utils.transformer import pose_to_matrix
+    from .inspection import inspection_poses
+
+    observation = current_observation(ctx)
+    measurement = ctx.measurements.get(object_id)
+    if not measurement or measurement["observation_id"] != observation["id"]:
+        raise ValueError("补看需要当前观测中已测量的 object_id")
+    camera = "left_wrist" if arm.arm_name == "left_arm" else "right_wrist"
+    if camera not in observation["views"]:
+        raise ValueError(f"本次观测缺少 {camera} 的有效标定，请选择其他视角")
+    manager = ctx.task_env.robot_manager
+    live_tool = pose_to_matrix(manager.get_link_pose(arm, arm.ee_link_name, env_idx_list=[0])[0])
+    base = manager.get_link_pose(arm, arm.base_link, env_idx_list=[0])[0][:3]
+    table = ctx.task_env.scene_manager._tables[0]
+    tabletop = float(table.get_world_pose()[0][2] + table.get_local_scale()[2] / 2)
+    points = np.asarray(json.loads(measurement["cloud_path"].read_text(encoding="utf-8"))["pc"])
+    with np.load(observation["views"][camera]["rgbd"], allow_pickle=False) as frame:
+        poses = inspection_poses(points, live_tool, frame["world_to_camera_optical"],
+                                 frame["intrinsic_matrix"], frame["depth_m"].shape[::-1],
+                                 base, tabletop)
+    if not poses:
+        raise ValueError(f"{camera} 未找到能容纳目标的观察位，请换臂或使用当前观测")
+    trials = []
+    attempt.update(camera=camera, object_id=object_id, inspection_trials=trials)
+    for pose in poses:
+        trial = {"pose": pose}
+        trials.append(trial)
+        try:
+            paths = _plan_open_paths(ctx, arm, [("inspect", pose)], trial)
+        except ValueError as exc:
+            trial.update(status="failed", reason=str(exc))
+            ctx.pump()
+            continue
+        trial["status"] = "success"
+        ctx.log(f"腕部补看 · {camera} 第 {len(trials)} 个观察位通过轨迹检查")
+        return paths
+    raise ValueError(f"{camera} 的 {len(trials)} 个观察位均未通过规划，可换臂或使用当前观测。"
+                     f"最后一次失败原因为 {trials[-1]['reason']}")
 
 
 def _check_target_pose(target, current):
@@ -116,31 +160,42 @@ def _plan_pickup_lift(ctx, arm, clearance, vertices, current, aperture, attempt)
     raise ValueError(f"当前抓姿的 {len(trials)} 个抬升终点均未通过检查。{reasons}")
 
 
-def check_motion(ctx, phase, arm, candidate_id=None):
-    """Check exactly one candidate with the requested arm, or check the loaded lift."""
+def check_motion(ctx, phase, arm, candidate_id=None, object_id=None):
+    """Only plan the requested phase. Nothing moves until move_arm."""
     robot = get_arm(ctx, arm)
     attempt = {"arm": arm, "phase": phase}
     ctx.motion_attempts.append(attempt)
     try:
-        return _check_and_store(ctx, phase, robot, candidate_id, attempt)
+        return _check_and_store(ctx, phase, robot, candidate_id, attempt, object_id)
     except (ValueError, RuntimeError) as exc:
         attempt.update(status="failed", reason=str(exc))
         raise
 
 
-def _check_and_store(ctx, phase, arm, candidate_id, attempt):
+def _check_and_store(ctx, phase, arm, candidate_id, attempt, requested_object):
     task_env = ctx.task_env
     layout = task_env.scene_manager.layout_manager
     aperture = commanded_aperture(ctx, arm)
-    if phase == "grasp":
+    if phase in ("inspect", "grasp"):
         if ctx.grasp_arm is not None:
-            raise ValueError("夹爪仍处于抓取状态，新的接近规划需要先打开它")
+            raise ValueError(f"{ctx.grasp_arm} 仍处于抓取状态，请先打开该臂的夹爪")
         if not np.isclose(aperture, arm.gripper_scale[1], rtol=0, atol=1e-6):
-            raise ValueError("预抓取规划需要夹爪张开")
+            raise ValueError(f"观察和预抓取规划需要 {arm.arm_name} 夹爪张开")
+    if phase == "inspect":
+        if candidate_id is not None or not requested_object:
+            raise ValueError("补看只需要 arm 和当前已测量的 object_id，请勿提供 candidate_id")
+        object_id = requested_object
+        current = None
+        paths = _plan_inspection(ctx, arm, object_id, attempt)
+    elif phase == "grasp":
         if type(candidate_id) is not int or candidate_id not in ctx.candidates:
             raise ValueError("请提供 generate_grasp_pose 返回的有效 candidate_id")
         record = ctx.candidates[candidate_id]
         object_id = record["object_id"]
+        if record["physics_steps"] != physics_steps(ctx):
+            raise ValueError("生成抓姿后机械臂已移动，请重新观测、测量并生成抓姿")
+        if requested_object is not None and requested_object != object_id:
+            raise ValueError("抓姿与 object_id 不匹配")
         attempt.update(rank=candidate_id, crosswise_error_deg=record["angle_error"])
         if arm.arm_name not in record["ik_arms"]:
             choices = "、".join(record["ik_arms"]) or "请使用 generate_grasp_pose 已返回的候选"
@@ -155,7 +210,8 @@ def _check_and_store(ctx, phase, arm, candidate_id, attempt):
         current = bottle_pose(layout, target["target_label"])
         _check_target_pose(target, current)
         task_env.render()
-        paths = _plan_grasp(ctx, arm, candidate, target["target_label"], attempt)
+        goals = [("pregrasp", candidate["pregrasp_pose"]), ("approach", candidate["grasp_pose"])]
+        paths = _plan_open_paths(ctx, arm, goals, attempt, target["target_label"])
     elif phase == "lift":
         if (ctx.grasp_arm != arm.arm_name
                 or not np.isclose(aperture, GRIPPER_CLOSED_M, rtol=0, atol=1e-6)):
@@ -165,6 +221,8 @@ def _check_and_store(ctx, phase, arm, candidate_id, attempt):
             raise ValueError(f"抬升计划使用当前已闭爪的候选 {held_candidate_id}")
         candidate_id = held_candidate_id
         object_id = ctx.grasp_object_id
+        if requested_object is not None and requested_object != object_id:
+            raise ValueError("夹持对象与 object_id 不匹配")
         target = get_target(ctx, object_id)
         label = target["target_label"]
         current = bottle_pose(layout, label)
@@ -185,7 +243,10 @@ def _check_and_store(ctx, phase, arm, candidate_id, attempt):
     attempt.update(status="success", plan_id=plan_id)
     result = {"plan_id": plan_id, "phase": phase, "arm": arm.arm_name, "candidate_id": candidate_id,
               "object_id": object_id, "segments": list(paths)}
-    if phase == "lift":
+    if phase == "inspect":
+        result.pop("candidate_id")
+        result["camera"] = attempt["camera"]
+    elif phase == "lift":
         result["planned_rise_m"] = ctx.lift_height_m
         result["planned_offset_world_m"] = lift_offset
     return result

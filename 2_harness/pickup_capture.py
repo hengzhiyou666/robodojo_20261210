@@ -1,4 +1,4 @@
-"""Capture RoboDojo head RGB-D and show its camera in the Isaac Sim viewport."""
+"""Capture calibrated RoboDojo RGB-D and show the head camera in Isaac Sim."""
 
 from pathlib import Path
 
@@ -6,10 +6,16 @@ import numpy as np
 from PIL import Image
 
 
-def _head_camera(task_env, env_idx):
+PICKUP_CAMERAS = ("head", "left_wrist", "right_wrist")
+
+
+def _camera_by_name(task_env, env_idx, camera_name):
     manager = task_env.camera_manager
-    camera_idx = manager.camera_names[env_idx].index("cam_head")
-    return manager.cameras[env_idx][camera_idx]
+    try:
+        camera_idx = manager.camera_names[env_idx].index(camera_name)
+        return manager.cameras[env_idx][camera_idx]
+    except (IndexError, ValueError) as error:
+        raise ValueError(f"在仿真环境 {env_idx} 找不到相机 {camera_name}") from error
 
 
 def set_pickup_view(task_env, env_idx=0, *, gui):
@@ -27,7 +33,7 @@ def set_pickup_view(task_env, env_idx=0, *, gui):
         return {"mode": "unavailable", "message": "没有可用的 Isaac Sim 视口"}
 
     try:
-        camera = _head_camera(task_env, env_idx)
+        camera = _camera_by_name(task_env, env_idx, "cam_head")
         camera_path = camera.prim_path
         viewport.camera_path = camera_path
         if str(viewport.camera_path) != camera_path:
@@ -71,32 +77,45 @@ def set_pickup_view(task_env, env_idx=0, *, gui):
     }
 
 
-def capture_head_rgbd(task_env, obs, run_dir):
-    frame = obs["vision"]["cam_head"]
+def capture_camera_rgbd(task_env, obs, run_dir, camera):
+    """Save the requested view and read its current optical transform."""
+    if camera not in PICKUP_CAMERAS:
+        raise ValueError(f"未知相机 {camera!r}，可用相机为 {', '.join(PICKUP_CAMERAS)}")
+    camera_name = f"cam_{camera}"
+    frame = obs["vision"].get(camera_name)
+    if frame is None or "color" not in frame:
+        raise ValueError(f"观测中缺少 {camera_name} 的 RGB 图像")
+    if "depth" not in frame:
+        raise ValueError(f"观测中缺少 {camera_name} 的深度图，请启用 distance_to_image_plane")
     rgb = np.asarray(frame["color"])
     depth = np.asarray(frame["depth"])
     if depth.ndim == 3 and depth.shape[-1] == 1:
         depth = depth[..., 0]
     if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.shape[:2] != depth.shape:
-        raise ValueError(f"RGB 和深度尺寸不一致: {rgb.shape}, {depth.shape}")
+        raise ValueError(f"{camera_name} 的 RGB 和深度尺寸不一致: {rgb.shape}, {depth.shape}")
     if not (np.isfinite(depth) & (depth > 0)).any():
-        raise ValueError("深度图没有有效像素")
+        raise ValueError(f"{camera_name} 的深度图没有有效像素")
 
-    camera = _head_camera(task_env, obs["env_idx"])
-    intrinsics = np.array(camera.get_intrinsics_matrix(device="cpu"), copy=True)
-    world_to_camera = np.asarray(camera.get_view_matrix_ros(device="cpu"))
+    sensor = _camera_by_name(task_env, obs["env_idx"], camera_name)
+    intrinsics = np.array(sensor.get_intrinsics_matrix(device="cpu"), copy=True)
+    # Isaac Sim recomputes world pose through the wrist mount for every call.
+    world_to_camera = np.asarray(sensor.get_view_matrix_ros(device="cpu"))
     if intrinsics.shape != (3, 3) or world_to_camera.shape != (4, 4):
-        raise ValueError("相机矩阵尺寸异常")
+        raise ValueError(f"{camera_name} 的相机矩阵尺寸异常")
     if not np.isfinite(intrinsics).all() or not np.isfinite(world_to_camera).all() or intrinsics[0, 0] <= 0:
-        raise ValueError("相机矩阵无效")
+        raise ValueError(f"{camera_name} 的相机矩阵无效")
 
     # Kit fits the vertical aperture to the rendered aspect ratio, while the camera reports the authored aperture.
     intrinsics[1, 1] = intrinsics[0, 0]
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(rgb).save(run_dir / "cam_head.png")
-    path = run_dir / "cam_head_rgbd.npz"
+    Image.fromarray(rgb).save(run_dir / f"{camera_name}.png")
+    path = run_dir / f"{camera_name}_rgbd.npz"
     np.savez_compressed(
         path, depth_m=depth, intrinsic_matrix=intrinsics, world_to_camera_optical=world_to_camera,
     )
     return path
+
+
+def capture_head_rgbd(task_env, obs, run_dir):
+    return capture_camera_rgbd(task_env, obs, run_dir, "head")

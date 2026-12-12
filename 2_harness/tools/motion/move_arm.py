@@ -4,6 +4,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from verify_sim_lift import bottle_pose
+from tools.perception.observe import current_observation
 
 from .state import (HOLD_STEPS, check_joints, get_arm, get_playback, get_target,
                     mark_motion_started, physics_steps)
@@ -47,6 +48,8 @@ def move_arm(ctx, plan_id, segment):
     pending = plan.pending
     if segment not in plan.paths:
         segments = "、".join(plan.paths)
+        if segment == "inspect" or "inspect" in plan.paths:
+            raise ValueError(f"计划 {plan_id} 只包含 {segments}，请为 {segment} 单独规划轨迹")
         status = "，且都已执行完毕" if not pending else ""
         phase = "lift" if segment == "lift" else "grasp"
         raise ValueError(
@@ -64,12 +67,16 @@ def move_arm(ctx, plan_id, segment):
     arm = get_arm(ctx, plan.arm)
     positions, velocities = plan.paths[segment]
     check_joints(ctx, arm, positions[0])
-    target = get_target(ctx, plan.object_id)
-    live_pose = bottle_pose(ctx.task_env.scene_manager.layout_manager, target["target_label"])
-    moved_m = np.linalg.norm(live_pose[:3, 3] - plan.target_pose[:3, 3])
-    rotation = Rotation.from_matrix(plan.target_pose[:3, :3].T @ live_pose[:3, :3]).magnitude()
-    if moved_m > 0.008 or rotation > np.deg2rad(5):
-        raise ValueError("目标相对规划时已移动，请重新检查轨迹")
+    if segment == "inspect":
+        if ctx.measurements[plan.object_id]["observation_id"] != current_observation(ctx)["id"]:
+            raise ValueError("补看计划对应的观测已更换，请重新规划")
+    else:
+        target = get_target(ctx, plan.object_id)
+        live_pose = bottle_pose(ctx.task_env.scene_manager.layout_manager, target["target_label"])
+        moved_m = np.linalg.norm(live_pose[:3, 3] - plan.target_pose[:3, 3])
+        rotation = Rotation.from_matrix(plan.target_pose[:3, :3].T @ live_pose[:3, :3]).magnitude()
+        if moved_m > 0.008 or rotation > np.deg2rad(5):
+            raise ValueError("目标相对规划时已移动，请重新检查轨迹")
 
     playback = get_playback(ctx)
     mark_motion_started(ctx)
@@ -81,8 +88,22 @@ def move_arm(ctx, plan_id, segment):
         arms_used.append(plan.arm)
     playback.move(arm, positions, velocities)
     result = {"plan_id": plan_id, "segment": segment, "arm": plan.arm, "object_id": plan.object_id}
-    if segment == "lift":
+    if segment == "inspect":
+        wrist = "left_wrist" if plan.arm == "left_arm" else "right_wrist"
+        result.update(camera=wrist, new_observation_required=True,
+                      view_hint=f"Request observe with camera={wrist} and locate the target in the new views.")
+        ctx.log(f"腕部补看 · {wrist} 已到达观察位，等待重新观测")
+    elif segment == "lift":
         result.update(_verify_lift(ctx, arm, positions[-1], target))
+    elif segment == "pregrasp":
+        batch = target["grasp_batch"]
+        if batch["shape"] == "tall" and len(batch["views"]) == 1:
+            wrist = "left_wrist" if plan.arm == "left_arm" else "right_wrist"
+            result["view_hint"] = (
+                f"The tall object's grasp used only {batch['views'][0]}. "
+                f"You may now observe {wrist} to inspect the middle before approach. "
+                "If you change the grasp, re-detect, measure and plan from the new observation."
+            )
     elif segment == "approach":
         ctx.last_grasp = plan
         ctx.report.update(arm=plan.arm, candidate_rank=plan.candidate_id)

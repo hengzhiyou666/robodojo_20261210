@@ -156,14 +156,17 @@ def run_task_episode(
                 sim_config["enable_scene_query_support"] = True
                 configs[sim_dir / f"{env_cfg_name}.yml"] = sim_config
             if capture_depth:
+                from pickup_capture import PICKUP_CAMERAS
+
                 camera_dir = config_dir / "camera"
                 source_camera = camera_dir / f"{env_config['config']['camera']}.yml"
                 camera_config = yaml.safe_load(source_camera.read_text(encoding="utf-8"))
                 env_config["config"]["camera"] = env_cfg_name
                 env_config["observation"]["vision"]["depth"] = True
-                camera_config["annotator"]["cam_head"]["distance_to_image_plane_capture"] = {
-                    "type": "distance_to_image_plane", "device": "cpu",
-                }
+                for camera in PICKUP_CAMERAS:
+                    camera_config["annotator"][f"cam_{camera}"]["distance_to_image_plane_capture"] = {
+                        "type": "distance_to_image_plane", "device": "cpu",
+                    }
                 configs[camera_dir / f"{env_cfg_name}.yml"] = camera_config
             for path, config in configs.items():
                 with path.open("x", encoding="utf-8") as config_file:

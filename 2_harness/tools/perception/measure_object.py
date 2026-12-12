@@ -1,45 +1,41 @@
-"""Project a selected SAM3 mask into RoboDojo world coordinates."""
+"""Fuse associated RGB-D mask samples for the object requested by Qwen."""
 
 import json
 
-from PIL import Image
+import numpy as np
 
-from general_pickup_perception import measure_target
-
+from .multiview import fuse_clouds
 from .observe import current_observation
 
 
-def _measure_mask(ctx, observation, detection, object_id):
-    with Image.open(observation["image"]) as source:
-        result, points, colors = measure_target(
-            source.convert("RGB"), detection["mask"], observation["rgbd"], object_id,
+def _view_advice(observation, result, points):
+    if len(result["views"]) != 1:
+        return
+    low, high = np.quantile(points, [0.025, 0.975], axis=0)
+    height = high[2] - low[2]
+    if height < 0.05 or height < 0.5 * min(high[:2] - low[:2]):
+        return
+    middle = (high[2] + low[2]) / 2
+    result["middle_band_points"] = int(np.sum(np.abs(points[:, 2] - middle) <= 0.08 * height))
+    arms = {"left_wrist": "left_arm", "right_wrist": "right_arm"}
+    available = [arms[k] for k in observation["views"] if k in arms]
+    if available:
+        result["inspection_arms"] = available
+        result["view_hint"] = (
+            "Tall object seen from only one view. Consider check_motion phase=inspect with object_id "
+            "and one arm to get a side view before grasp selection. Re-observing without moving "
+            "cannot change the viewing angle."
         )
 
-    directory = observation["directory"] / "measurements" / object_id
-    directory.mkdir(parents=True, exist_ok=True)
-    cloud_path = directory / "target_cloud.json"
-    cloud_path.write_text(
-        json.dumps(
-            {
-                "frame": result["frame"],
-                "object_id": object_id,
-                "camera": detection["camera"],
-                "sam3_prompt": detection["sam3_prompt"],
-                "pc": points.tolist(),
-                "pc_color": colors.tolist(),
-            },
-            ensure_ascii=False, allow_nan=False,
-        ) + "\n",
-        encoding="utf-8",
-    )
-    ctx.measurements[object_id] = {
-        **result,
-        "cloud_path": cloud_path,
-        "observation_dir": observation["directory"],
-        "rgbd_path": observation["rgbd"],
-        "observation_id": observation["id"],
-    }
-    return result
+
+def save_cloud(path, detection, sources):
+    points, colors = fuse_clouds([item["cloud"] for item in sources.values()])
+    path.write_text(json.dumps({
+        "frame": "world", "object_id": detection["id"], "camera": next(iter(sources)),
+        "views": list(sources), "sam3_prompt": detection["sam3_prompt"],
+        "pc": points.tolist(), "pc_color": np.rint(colors).astype(np.uint8).tolist(),
+    }, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+    return points
 
 
 def measure_object(ctx, object_id):
@@ -48,10 +44,24 @@ def measure_object(ctx, object_id):
     if detection is None or detection["observation_id"] != observation["id"]:
         raise ValueError("请使用当前观测中 find_object 返回的物体编号")
 
-    if measurement := ctx.measurements.get(object_id):
-        result = {key: measurement[key] for key in ("object_id", "frame", "surface_median_xyz_m", "valid_points")}
-    else:
-        result = _measure_mask(ctx, observation, detection, object_id)
+    if object_id not in ctx.measurements:
+        directory = observation["directory"] / "measurements" / object_id
+        directory.mkdir(parents=True, exist_ok=True)
+        cloud_path = directory / "target_cloud.json"
+        sources = detection["sources"]
+        points = save_cloud(cloud_path, detection, sources)
+        result = {
+            "object_id": object_id, "frame": "world", "views": list(sources),
+            "surface_median_xyz_m": np.median(points, axis=0).tolist(), "valid_points": len(points),
+        }
+        _view_advice(observation, result, points)
+        ctx.measurements[object_id] = {
+            "result": result, "cloud_path": cloud_path, "observation_dir": observation["directory"],
+            "observation_id": observation["id"],
+        }
+    result = ctx.measurements[object_id]["result"]
+    if "view_hint" in result:
+        ctx.log(f"measure_object · 只有一个视角，物体中段采到 {result['middle_band_points']} 个点，可规划腕部补看")
     xyz = ", ".join(f"{value:.4f}" for value in result["surface_median_xyz_m"])
-    ctx.log(f"measure_object 结果：世界坐标 ({xyz}) m，有效点 {result['valid_points']} 个")
+    ctx.log(f"measure_object · {', '.join(result['views'])} · 世界坐标 ({xyz}) m，有效点 {result['valid_points']} 个")
     return result
