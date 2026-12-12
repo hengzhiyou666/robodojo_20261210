@@ -1,4 +1,4 @@
-"""Plan and validate one inspection, grasp or lift without advancing physics."""
+"""Plan and validate one camera, grasp or lift motion without advancing physics."""
 
 import json
 
@@ -14,6 +14,10 @@ from tools.perception.observe import current_observation
 
 from .state import (GRIPPER_CLOSED_M, MotionPlan, commanded_aperture, get_arm,
                     get_target, physics_steps)
+
+
+class ViewUnavailable(ValueError):
+    """No calibrated, checked view was available. No motion was executed."""
 
 
 def _collision_checker(planner):
@@ -84,45 +88,61 @@ def _plan_open_paths(ctx, arm, goals, attempt, label=None):
     return paths
 
 
-def _plan_inspection(ctx, arm, object_id, attempt):
+def _plan_view_motion(ctx, arm, object_id, attempt):
     from utils.transformer import pose_to_matrix
     from .inspection import inspection_poses
 
+    phase = attempt["phase"]
     observation = current_observation(ctx)
-    measurement = ctx.measurements.get(object_id)
-    if not measurement or measurement["observation_id"] != observation["id"]:
-        raise ValueError("补看需要当前观测中已测量的 object_id")
-    camera = "left_wrist" if arm.arm_name == "left_arm" else "right_wrist"
-    if camera not in observation["views"]:
-        raise ValueError(f"本次观测缺少 {camera} 的有效标定，请选择其他视角")
+    wrist = "left_wrist" if arm.arm_name == "left_arm" else "right_wrist"
+    camera = "head" if phase == "clear_view" else wrist
+    if phase == "inspect":
+        measurement = ctx.measurements.get(object_id)
+        if not measurement or measurement["observation_id"] != observation["id"]:
+            raise ValueError("补看需要当前观测中已测量的 object_id")
+        attempt["object_id"] = object_id
+    elif "head" not in observation["views"]:
+        raise ViewUnavailable("本次观测缺少 head 的有效标定，无法规划桌面搜索")
+    if wrist not in observation["views"]:
+        raise ViewUnavailable(f"本次观测缺少 {wrist} 的有效标定，请选择其他视角")
     manager = ctx.task_env.robot_manager
     live_tool = pose_to_matrix(manager.get_link_pose(arm, arm.ee_link_name, env_idx_list=[0])[0])
     base = manager.get_link_pose(arm, arm.base_link, env_idx_list=[0])[0][:3]
     table = ctx.task_env.scene_manager._tables[0]
-    tabletop = float(table.get_world_pose()[0][2] + table.get_local_scale()[2] / 2)
-    points = np.asarray(json.loads(measurement["cloud_path"].read_text(encoding="utf-8"))["pc"])
-    with np.load(observation["views"][camera]["rgbd"], allow_pickle=False) as frame:
-        poses = inspection_poses(points, live_tool, frame["world_to_camera_optical"],
-                                 frame["intrinsic_matrix"], frame["depth_m"].shape[::-1],
-                                 base, tabletop)
-    if not poses:
-        raise ValueError(f"{camera} 未找到能容纳目标的观察位，请换臂或使用当前观测")
+    center = table.get_world_pose()[0]
+    dimensions = table.get_local_scale()
+    with np.load(observation["views"][wrist]["rgbd"], allow_pickle=False) as frame:
+        if phase == "inspect":
+            tabletop = float(center[2] + dimensions[2] / 2)
+            points = np.asarray(json.loads(measurement["cloud_path"].read_text(encoding="utf-8"))["pc"])
+            poses = inspection_poses(points, live_tool, frame["world_to_camera_optical"],
+                                     frame["intrinsic_matrix"], frame["depth_m"].shape[::-1],
+                                     base, tabletop, side_view=getattr(ctx, "strategy", None) == "guided")
+        else:
+            from .search_views import search_poses
+
+            with np.load(observation["views"]["head"]["rgbd"], allow_pickle=False) as head:
+                poses = search_poses(phase, arm.arm_name, live_tool, base, center, dimensions, head, frame)
+
+    description = {"inspect": "腕部补看", "clear_view": "让出主摄视野", "scan": "腕部搜索"}[phase]
     trials = []
-    attempt.update(camera=camera, object_id=object_id, inspection_trials=trials)
+    attempt.update(camera=camera, observation_id=observation["id"], inspection_trials=trials)
+    if not poses:
+        raise ViewUnavailable(f"{description}未找到可用观察位，请换臂或使用当前观测")
     for pose in poses:
         trial = {"pose": pose}
         trials.append(trial)
         try:
-            paths = _plan_open_paths(ctx, arm, [("inspect", pose)], trial)
+            paths = _plan_open_paths(ctx, arm, [(phase, pose)], trial)
         except ValueError as exc:
             trial.update(status="failed", reason=str(exc))
             ctx.pump()
             continue
         trial["status"] = "success"
-        ctx.log(f"腕部补看 · {camera} 第 {len(trials)} 个观察位通过轨迹检查")
+        ctx.log(f"{description} · {camera} 第 {len(trials)} 个观察位通过轨迹检查")
         return paths
-    raise ValueError(f"{camera} 的 {len(trials)} 个观察位均未通过规划，可换臂或使用当前观测。"
-                     f"最后一次失败原因为 {trials[-1]['reason']}")
+    raise ViewUnavailable(f"{camera} 的 {len(trials)} 个观察位均未通过规划。"
+                          f"最后一次失败原因为 {trials[-1]['reason']}")
 
 
 def _check_target_pose(target, current):
@@ -176,17 +196,21 @@ def _check_and_store(ctx, phase, arm, candidate_id, attempt, requested_object):
     task_env = ctx.task_env
     layout = task_env.scene_manager.layout_manager
     aperture = commanded_aperture(ctx, arm)
-    if phase in ("inspect", "grasp"):
+    if phase in ("clear_view", "scan") and getattr(ctx, "strategy", None) != "guided":
+        raise ValueError(f"{phase} 仅适用于 guided 策略")
+    if phase in ("clear_view", "scan", "inspect", "grasp"):
         if ctx.grasp_arm is not None:
             raise ValueError(f"{ctx.grasp_arm} 仍处于抓取状态，请先打开该臂的夹爪")
         if not np.isclose(aperture, arm.gripper_scale[1], rtol=0, atol=1e-6):
             raise ValueError(f"观察和预抓取规划需要 {arm.arm_name} 夹爪张开")
-    if phase == "inspect":
-        if candidate_id is not None or not requested_object:
+    if phase in ("clear_view", "scan", "inspect"):
+        if phase == "inspect" and (candidate_id is not None or not requested_object):
             raise ValueError("补看只需要 arm 和当前已测量的 object_id，请勿提供 candidate_id")
+        if phase != "inspect" and (candidate_id is not None or requested_object is not None):
+            raise ValueError(f"{phase} 只需要 phase 和 arm，请勿提供 object_id 或 candidate_id")
         object_id = requested_object
         current = None
-        paths = _plan_inspection(ctx, arm, object_id, attempt)
+        paths = _plan_view_motion(ctx, arm, object_id, attempt)
     elif phase == "grasp":
         if type(candidate_id) is not int or candidate_id not in ctx.candidates:
             raise ValueError("请提供 generate_grasp_pose 返回的有效 candidate_id")
@@ -238,13 +262,15 @@ def _check_and_store(ctx, phase, arm, candidate_id, attempt, requested_object):
 
     plan_id = f"plan_{len(ctx.plans) + 1}"
     ctx.plans[plan_id] = MotionPlan(arm.arm_name, object_id, candidate_id, paths,
-                                    physics_steps(ctx), current)
+                                    physics_steps(ctx), current, observation_id=attempt.get("observation_id"))
     attempt.pop("stage", None)
     attempt.update(status="success", plan_id=plan_id)
     result = {"plan_id": plan_id, "phase": phase, "arm": arm.arm_name, "candidate_id": candidate_id,
               "object_id": object_id, "segments": list(paths)}
-    if phase == "inspect":
+    if phase in ("clear_view", "scan", "inspect"):
         result.pop("candidate_id")
+        if object_id is None:
+            result.pop("object_id")
         result["camera"] = attempt["camera"]
     elif phase == "lift":
         result["planned_rise_m"] = ctx.lift_height_m

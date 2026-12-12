@@ -6,8 +6,11 @@ from scipy.spatial.transform import Rotation
 from verify_sim_lift import bottle_pose
 from tools.perception.observe import current_observation
 
-from .state import (HOLD_STEPS, check_joints, get_arm, get_playback, get_target,
-                    mark_motion_started, physics_steps)
+from .state import (HOLD_STEPS, check_joints, commanded_aperture, get_arm, get_playback,
+                    get_target, mark_motion_started, physics_steps)
+
+
+_VIEW_SEGMENTS = {"inspect", "clear_view", "scan"}
 
 
 def _verify_lift(ctx, arm, final_joint_position, target):
@@ -48,7 +51,7 @@ def move_arm(ctx, plan_id, segment):
     pending = plan.pending
     if segment not in plan.paths:
         segments = "、".join(plan.paths)
-        if segment == "inspect" or "inspect" in plan.paths:
+        if segment in _VIEW_SEGMENTS or _VIEW_SEGMENTS.intersection(plan.paths):
             raise ValueError(f"计划 {plan_id} 只包含 {segments}，请为 {segment} 单独规划轨迹")
         status = "，且都已执行完毕" if not pending else ""
         phase = "lift" if segment == "lift" else "grasp"
@@ -67,9 +70,14 @@ def move_arm(ctx, plan_id, segment):
     arm = get_arm(ctx, plan.arm)
     positions, velocities = plan.paths[segment]
     check_joints(ctx, arm, positions[0])
-    if segment == "inspect":
-        if ctx.measurements[plan.object_id]["observation_id"] != current_observation(ctx)["id"]:
-            raise ValueError("补看计划对应的观测已更换，请重新规划")
+    if segment in _VIEW_SEGMENTS:
+        if segment != "inspect" and getattr(ctx, "strategy", None) != "guided":
+            raise ValueError(f"{segment} 仅适用于 guided 策略")
+        if plan.observation_id != current_observation(ctx)["id"]:
+            raise ValueError("观察计划对应的观测已更换，请重新规划")
+        if ctx.grasp_arm is not None or not np.isclose(
+                commanded_aperture(ctx, arm), arm.gripper_scale[1], rtol=0, atol=1e-6):
+            raise ValueError(f"观察动作要求 {plan.arm} 张爪且没有机械臂处于抓取状态")
     else:
         target = get_target(ctx, plan.object_id)
         live_pose = bottle_pose(ctx.task_env.scene_manager.layout_manager, target["target_label"])
@@ -88,7 +96,14 @@ def move_arm(ctx, plan_id, segment):
         arms_used.append(plan.arm)
     playback.move(arm, positions, velocities)
     result = {"plan_id": plan_id, "segment": segment, "arm": plan.arm, "object_id": plan.object_id}
-    if segment == "inspect":
+    if segment in ("clear_view", "scan"):
+        camera = "head" if segment == "clear_view" else (
+            "left_wrist" if plan.arm == "left_arm" else "right_wrist")
+        result.pop("object_id")
+        result.update(camera=camera, new_observation_required=True,
+                      view_hint=f"Request a fresh observe with camera={camera} before continuing.")
+        ctx.log(f"{plan.arm} 已到达{('避让' if segment == 'clear_view' else '搜索')}位，等待重新观测")
+    elif segment == "inspect":
         wrist = "left_wrist" if plan.arm == "left_arm" else "right_wrist"
         result.update(camera=wrist, new_observation_required=True,
                       view_hint=f"Request observe with camera={wrist} and locate the target in the new views.")
@@ -97,7 +112,8 @@ def move_arm(ctx, plan_id, segment):
         result.update(_verify_lift(ctx, arm, positions[-1], target))
     elif segment == "pregrasp":
         batch = target["grasp_batch"]
-        if batch["shape"] == "tall" and len(batch["views"]) == 1:
+        if (getattr(ctx, "strategy", None) != "guided" and batch["shape"] == "tall"
+                and len(batch["views"]) == 1):
             wrist = "left_wrist" if plan.arm == "left_arm" else "right_wrist"
             result["view_hint"] = (
                 f"The tall object's grasp used only {batch['views'][0]}. "

@@ -44,7 +44,7 @@ def _aim_rotation(camera_from_tool, intrinsics, image_size):
 
 
 def inspection_poses(points, world_from_tool, world_to_camera_optical, intrinsics, image_size,
-                     arm_base_xyz, table_top_z):
+                     arm_base_xyz, table_top_z, *, side_view=False):
     """Return up to 12 candidate world-frame link6 poses in wxyz order.
 
     The camera stays separated from the observed object. The caller must check
@@ -82,11 +82,15 @@ def inspection_poses(points, world_from_tool, world_to_camera_optical, intrinsic
         base_direction = np.linalg.inv(world_to_camera)[:2, 3] - aim[:2]
     azimuth = float(np.arctan2(base_direction[1], base_direction[0]))
     nominal_distance = np.clip(2.0 * size, 0.225, 0.46)
-    distances = nominal_distance * np.array([0.78, 0.98, 1.22])
+    distances = nominal_distance * np.array([0.68, 0.78, 0.98, 1.22] if side_view else [0.78, 0.98, 1.22])
     rolls = Rotation.from_euler("z", [0, -35, 35, 180], degrees=True).as_matrix() @ aim_rotation
     up = np.array([0., 0., 1.])
     trials = []
-    for delta, elevation, distance in product([0, 28, -28, 55, -55, 75, -75], [24, 34, 44], distances):
+    # Guided inspection supplements the head view with a shallow angle on the
+    # target's side. Keep the same jaw clearance and visibility checks below.
+    elevations = (10, 15, 20) if side_view else (24, 34, 44)
+    preferred_elevation = 15 if side_view else 30
+    for delta, elevation, distance in product([0, 28, -28, 55, -55, 75, -75], elevations, distances):
         angle = azimuth + np.deg2rad(delta)
         pitch = np.deg2rad(elevation)
         outward = np.array([np.cos(angle) * np.cos(pitch), np.sin(angle) * np.cos(pitch), np.sin(pitch)])
@@ -118,7 +122,15 @@ def inspection_poses(points, world_from_tool, world_to_camera_optical, intrinsic
             travel = np.linalg.norm(tool_position - world_from_tool[:3, 3])
             extension = max(0.0, np.linalg.norm(tool_position - arm_base) - 0.50)
             score = (0.25 * tool_turn + 0.8 * travel + 2.0 * extension + 0.55 * abs(fill - 0.53)
-                     + 0.003 * abs(elevation - 30) + 0.001 * abs(delta))
+                     + 0.003 * abs(elevation - preferred_elevation) + 0.001 * abs(delta))
+            if side_view:
+                # A low, shallow view can put link6 directly over the shoulder.
+                # Prefer a forward reach and avoid folding back over the base.
+                reach = tool_position[:2] - arm_base[:2]
+                radius = np.linalg.norm(reach)
+                alignment = reach @ tool_rotation[:2, 0] / max(radius, 0.01)
+                score += 4.0 * max(0., 0.115 - radius) + 0.14 * (1 - alignment)
+                score += 1.8 * max(0., 0.04 - reach[1])
             quat = Rotation.from_matrix(tool_rotation).as_quat(scalar_first=True)
             trials.append((score, delta, elevation, roll_index, distance, np.r_[tool_position, quat].tolist()))
 

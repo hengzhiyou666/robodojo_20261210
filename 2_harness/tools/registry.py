@@ -24,14 +24,20 @@ def _choice(*values):
     return {"type": "string", "enum": list(values)}
 
 
-def pickup_registry():
+def pickup_registry(strategy="multiview"):
+    if strategy not in ("guided", "multiview"):
+        raise ValueError(f"未知观察策略 {strategy!r}")
+    guided = strategy == "guided"
+    phases = ("clear_view", "scan") if guided else ()
     string = {"type": "string"}
     arm_name = _choice("left_arm", "right_arm")
     available = (
-        _tool(observe, "Capture all available RGB-D views together. Choose the main view (head for overview). "
+        _tool(observe, "Capture calibrated RGB-D and show the current search view." if guided else
+              "Capture all available RGB-D views together. Choose the main view (head for overview). "
               "Returns one observation_id and a labeled camera preview.",
               ["camera"], camera=_choice(*PICKUP_CAMERAS)),
-        _tool(find_object, "Segment the requested category and optional color in all views of the latest "
+        _tool(find_object, "Segment the current search views using a category and optional color." if guided else
+              "Segment the requested category and optional color in all views of the latest "
               "observation. Returns object IDs, camera names, boxes, scores and labeled images.",
               ["observation_id", "name"], observation_id=string, name=string, color={"type": ["string", "null"]}),
         _tool(measure_object, "Measure one detected object using masks and depth from matching views. "
@@ -40,19 +46,26 @@ def pickup_registry():
               "solutions at both endpoints. Returns a recommended candidate and arm. Repeat on the same object "
               "to check more candidates if remaining_unchecked_count is positive.",
               ["object_id"], object_id=string),
-        _tool(check_motion, "Plan and collision-check motion for the chosen arm. Optional phase inspect needs "
+        _tool(check_motion, ("clear_view withdraws one arm from the head view. scan points its wrist at "
+              "the table. Both take phase and arm only. " if guided else "") +
+              "Plan and collision-check motion for the chosen arm. Phase inspect needs "
               "a measured object_id and plans a contact-free wrist viewpoint with open fingers. "
               "Phase grasp needs one candidate_id "
               "and returns a plan with pregrasp and approach segments. Phase lift checks the currently grasped "
               "object and returns a plan with a lift segment. Planning leaves the arm in place.",
-              ["phase", "arm"], phase=_choice("inspect", "grasp", "lift"), arm=arm_name,
+              ["phase", "arm"], phase=_choice(*phases, "inspect", "grasp", "lift"), arm=arm_name,
               candidate_id={"type": "integer"}, object_id=string),
         _tool(move_arm, "Execute one segment from a checked plan. Inspect moves the wrist to look at the object. "
               "Pregrasp reaches the staging pose, approach reaches "
               "the grasp pose with open jaws, and lift raises and briefly holds the object. Lift returns the simulator verdict.",
-              ["plan_id", "segment"], plan_id=string, segment=_choice("inspect", "pregrasp", "approach", "lift")),
+              ["plan_id", "segment"], plan_id=string, segment=_choice(*phases, "inspect", "pregrasp", "approach", "lift")),
         _tool(control_gripper, "Open or close the specified gripper. Closing requires an arm already at a checked "
               "grasp pose. This tool controls only the jaws.", ["arm", "command"], arm=arm_name,
               command=_choice("open", "close")),
     )
-    return {tool.name: tool for tool in available}
+    registry = {tool.name: tool for tool in available}
+    if guided:
+        from tools.perception.guided import GuidedSearch
+
+        return GuidedSearch().wrap(registry)
+    return registry

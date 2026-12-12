@@ -48,16 +48,55 @@ env -u PYTHONPATH conda run --no-capture-output -n RoboDojo \
 
 桌面会话下会打开 Isaac Sim 并显示头部相机。无界面运行时在命令末尾加 `--headless`，同样保存视频。终端逐轮显示 Qwen 选中的工具、模型耗时、Harness 执行结果和工具耗时。
 
+### 一次比较两种观察策略
+
+在安装好模型和资产的 NVIDIA GPU 机器上运行，去掉 `--headless` 即可显示 Isaac Sim 窗口。
+
+```bash
+env -u PYTHONPATH conda run --no-capture-output -n RoboDojo \
+  python -u 2_harness/compare_general_pickup.py --headless
+```
+
+| 策略 | 检测和补拍 | 抓取臂 |
+| --- | --- | --- |
+| A · `multiview`（默认） | SAM3 分别检测三个同步视角。Qwen 可选择移腕补看 | 双臂分别检查可达性 |
+| B · `guided` | 先用主摄检测，按下图搜索或补拍。Qwen 逐次发起规划和移动，Harness 校验搜索阶段 | 成功到达侧拍位后只使用该臂抓取。腕部搜索找到目标时也用对应机械臂 |
+
+```mermaid
+flowchart TD
+    A[主摄检测] --> B{发现目标}
+    B -->|是| C[测量目标到两臂基座的距离]
+    C --> D[近臂张爪移动到低角度侧拍位]
+    D --> E[主摄和近腕同步重拍并重新分割]
+    E --> F[融合能确认属于同一物体的点云]
+    B -->|否| G[左右臂依次让出主摄桌面区域]
+    G --> H{主摄再次检测}
+    H -->|找到| C
+    H -->|未找到| I{左腕巡视桌面}
+    I -->|未找到| J{右腕巡视桌面}
+    I -->|找到| K[测量腕部发现的目标]
+    J -->|找到| K
+    J -->|未找到| L[允许换关键词重试]
+    K --> M[生成抓姿并检查同臂可达性]
+    F --> M
+```
+
+两版都保留碰撞检查。让视动作尽量移开夹爪，固定基座可能仍在画面边缘。B 的侧拍候选采用 10–20° 俯角，最多执行一次补拍移动。若找不到可用的侧拍轨迹，记录原因并允许用主摄数据做双臂规划。若已到达侧拍位但新图像无法关联，保留独立的有效测量，并维持同臂限制。观察位移、实际采用的点云和抓取臂分别记录在 `pickup.json` 的 `view_actions`、`grasp_views` 和 `arm` 中。抓姿排序使用点云可见轮廓中心、可见高度中段、夹持宽度和双侧支撑作为几何依据，不能直接测出质量重心。
+
+脚本先跑 A 再跑 B，每版按相同顺序使用第 1 组布局 0–9，每局最多 36 次 Qwen 回复。旧版 5/10 使用 24 次回复上限，因此对历史成绩的差值只作参考。对比脚本核对布局文件摘要、位置、任务指令和轮数上限，统计检出、有效抓姿、执行抬升及最终判分。缺少完整报告、进程崩溃或 GPU 不可用时不计算成功率。
+
+结果在 `6_runs/robodojo_pickup_ab_*/comparison.json`，每轮日志分别位于 `A/` 和 `B/`。默认较高成绩达到 8/10 才用该策略追加测试开放任务 General Pickup 的第 1 组布局 10–29，同分选 A，扩测单独写入 `extra/summary.json`。用 `--min-passed 9` 可提高门槛，用 `--no-extra` 仅做对比。用 `--compare-only 已有对比目录` 可重新汇总已有 A、B 结果，不启动仿真。当前本地评测使用 PhysX 目标复核和仿真几何，不代表官方榜单提交成绩。
+
 ### 单独复测奖杯和腕部补看
 
 第 1 组布局 8 对应十轮测试中的第 9 轮。只加载这一份官方布局，保持物体原始位置。
 
 ```bash
 env -u PYTHONPATH conda run --no-capture-output -n RoboDojo \
-  python -u 2_harness/run_general_pickup.py --seed 1 --layout 8
+  python -u 2_harness/run_general_pickup.py --seed 1 --layout 8 --strategy guided
 ```
 
-`observe` 的 `camera` 可选 `head`、`left_wrist`、`right_wrist`，只改变主画面。每次采集使用同一物理步的所有可用 RGB-D 图像。腕部缺少标定或深度时，日志会说明跳过了哪个机位。两个机位的实例归属有歧义时保留独立编号。融合使用 3 mm 体素，生成抓姿前逐相机从真实光心做本地 PhysX 射线复核。
+`observe` 的 `camera` 可选 `head`、`left_wrist`、`right_wrist`，只改变主画面。每次采集使用同一物理步的所有可用 RGB-D 图像。B 仅展示和分割当前阶段需要的视角，其他相机的标定供运动规划使用。腕部缺少标定或深度时，日志会说明跳过了哪个机位。两个机位的实例归属有歧义时保留独立编号。融合使用 3 mm 体素，生成抓姿前逐相机从各自光心做本地 PhysX 射线复核。
 
 若只有头部看到目标，Qwen 可在测量后选择 `check_motion` 的 `inspect` 阶段，提供 `arm` 和 `object_id`。Harness 按腕部标定尝试从侧面看向物体中段，检查关节、桌面和场景碰撞。只有 Qwen 再选择 `move_arm` 执行该计划的 `inspect` 段才会移动。移动后需重新观测、识别、测量，再使用新编号生成抓姿。能投影进画幅的观察位仍可能有遮挡，能否补到有效点以本次测量为准。
 
