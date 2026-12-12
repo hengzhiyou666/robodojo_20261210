@@ -2,7 +2,7 @@
 
 用 Qwen3.5-4B、SAM3、GraspGenX 和 cuRobo 在 RoboDojo 仿真中完成 **General Pickup**。默认运行 ARX X5、布局 0、一个回合。该布局的指令是 `Pick up the mint green scissors by 10 cm.`
 
-Qwen 每轮选择一个工具并填写参数。Harness 校验参数，执行工具，把结果交还给 Qwen。七个工具的定义见[工具注册表](2_harness/tools/registry.py)，交互过程见[工具循环](2_harness/agent/tool_loop.py)。
+当前使用方案 A，同步采集头部和两路腕部相机，按需主动补看。Qwen 每轮选择一个工具并填写参数。Harness 校验参数，执行工具，把结果交还给 Qwen。七个工具的定义见[工具注册表](2_harness/tools/registry.py)，交互过程见[工具循环](2_harness/agent/tool_loop.py)。
 
 | 工具 | 在本项目中做什么 |
 | --- | --- |
@@ -74,7 +74,26 @@ env -u PYTHONPATH conda run --no-capture-output -n RoboDojo \
 
 批次输出位于 `6_runs/robodojo_pickup_batch_*/`。每轮的 `round_XX/pickup.json` 和 `tool_trace.jsonl` 单独保存，开始运动的回合会录制 `cam_head.mp4`。最终的 `summary.json` 列出每轮的结果、实际运动的机械臂和实测最低抬升高度。仿真在策略开始前跳过的布局会标为无回合报告。如果有回合未通过或缺少报告，程序写完汇总并以状态码 1 退出。
 
-2026-12-11 本机的头部单视角版本完成一次十轮实测，**通过 5/10**。右臂抓起耳机、鼠标和打蛋器，左臂抓起充电宝和海螺。通过回合在保持期间的最低抬升为 114.9–121.5 mm。多视角版本需要重新评测，结果以本次生成的 `summary.json` 为准。
+2026-12-11 本机的头部单视角版本完成一次十轮实测，**通过 5/10**。右臂抓起耳机、鼠标和打蛋器，左臂抓起充电宝和海螺。通过回合在保持期间的最低抬升为 114.9–121.5 mm。2026-12-12 的多视角方案 A 在相同首批通过 8/10，扩测通过 10/20，优化前合计 18/30。详见[逐局复盘](0_docs/general_pickup_a_20261212.md)。新版成功率仍需实测。
+
+### 复测与诊断
+
+在仓库根目录执行。第一条跑完整 30 局，第二条只回归当时失败的 12 局。两条任选一条，默认显示仿真窗口。批次内按布局编号升序加载原始布局，保留目标与障碍物的位置。
+
+```bash
+env -u PYTHONPATH conda run --no-capture-output -n RoboDojo python -u 2_harness/run_general_pickup_batch.py --start-layout 0 --count 30
+env -u PYTHONPATH conda run --no-capture-output -n RoboDojo python -u 2_harness/run_general_pickup_batch.py --layouts 1,5,12,13,14,18,21,22,23,24,25,28
+```
+
+把下面的目录换成终端打印的实际批次目录。可传多个布局互不重叠的批次。加 `--json` 输出结构化数据。
+
+```bash
+python3 2_harness/review_general_pickup.py 6_runs/robodojo_pickup_batch_XXXX
+```
+
+- 每局最多 36 轮。同步观测和成功执行的分割在相同物理步按查询复用，连续 5 次只读取缓存且任务未通过时停止该局。去除颜色后仍然全图漏检时，每帧最多做一轮分区补检。
+- `pickup.json` 的 `endpoint_checks` 记录张开夹指的预抓与抓取端点检查，`planning_attempts` 记录真实规划、碰撞对象和求解信息。夹指整盒命中时，再用覆盖真实凸包的 16 个分段盒复核。预抓轨迹优化失败且有有效逆解时，最多重试两个不同关节解，仍需通过原有路径检查。
+- 首次抬升的目标是 115 mm。保持期间最低高度在 75–100 mm、上下波动不超过 5 mm 时，Qwen 可申请一次新抬升计划，只补到 115 mm，最多补 40 mm。所有抬升仍需逐段检查、执行和验收，结果保存在 `lift_history`。工具不会自行移动机械臂。
 
 ## 验收和输出
 

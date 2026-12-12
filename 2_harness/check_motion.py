@@ -114,41 +114,45 @@ def solver_summary(result):
         "successful_seeds": int(success.count_nonzero().item()) if success is not None else 0,
         "feasible_seeds": int(feasible.count_nonzero().item()) if feasible is not None else None,
     }
+    errors_by_seed = []
     for name in ("position_error", "rotation_error"):
         errors = getattr(result, name, None)
         if errors is not None:
             values = errors.detach().cpu().numpy()
+            errors_by_seed.append(values)
             finite = values[np.isfinite(values)]
             if finite.size:
                 summary[f"min_{name}"] = float(finite.min())
+    # TrajOpt may drop feasibility metrics when selecting its top result.
+    # Distinguish a missed pose from a rejected path with a converged endpoint.
+    pos_tol = getattr(result, "position_tolerance", None)
+    rot_tol = getattr(result, "orientation_tolerance", None)
+    if len(errors_by_seed) == 2 and pos_tol and rot_tol:
+        pos, rot = errors_by_seed
+        summary["pose_converged_seeds"] = int(np.count_nonzero((pos < float(pos_tol)) & (rot < float(rot_tol))))
     return summary
 
 
-def trace_solver(solver, attempts):
+def trace_solver(solver, attempts, ik_seeds=None):
     solve = solver.solve_pose
 
     def solve_and_record(*args, **kwargs):
         result = solve(*args, **kwargs)
         attempts.append(solver_summary(result))
+        if ik_seeds is not None and attempts[-1]["successful_seeds"]:
+            # Snapshot only successful seeds before cuRobo reuses the CUDA buffers.
+            # The goal here includes RoboDojo's world-to-base transform and frame bias.
+            goal = args[0] if args else kwargs["goal_tool_poses"]
+            solutions = result.solution.detach().cpu().numpy()
+            mask = result.success.detach().cpu().numpy()
+            if mask.dtype == bool and solutions.shape == (*mask.shape, len(solver.joint_names)):
+                ik_seeds.extend((row, goal) for row in solutions[mask] if np.isfinite(row).all())
         return result
 
     return patch.object(solver, "solve_pose", new=solve_and_record)
 
 
-def plan_segment(planner, start, target, base_pose):
-    motion = planner.motion_planner
-    ik, optimization = [], []
-    diagnostics = {"ik_attempts": ik, "trajectory_optimization_attempts": optimization}
-    with trace_solver(motion.ik_solver, ik), trace_solver(motion.trajopt_solver, optimization):
-        result = planner.plan_path(start, target, real_robot_pose=base_pose)
-    if result["status"] != "Success":
-        if ik and not any(attempt["successful_seeds"] for attempt in ik):
-            reason = "no_collision_aware_ik_solution"
-        elif optimization and not any(attempt["successful_seeds"] for attempt in optimization):
-            reason = "trajectory_optimization_failed"
-        else:
-            reason = "planner_returned_no_path"
-        return {"status": "failed", "reason": reason, "diagnostics": diagnostics}
+def _checked_trajectory(result, start, diagnostics):
     positions = np.asarray(result["position"], dtype=float)
     velocities = np.asarray(result["velocity"], dtype=float)
     if (
@@ -162,6 +166,101 @@ def plan_segment(planner, start, target, base_pose):
         "status": "success", "position": positions.tolist(), "velocity": velocities.tolist(),
         "diagnostics": diagnostics,
     }
+
+
+def _check_joint_path(planner, segment, joint_goal, goal, trial):
+    """Verify the executed DOFs and FK, not the optimizer's full robot state."""
+    motion = planner.motion_planner
+    q = np.asarray(segment["position"])
+    qd = np.asarray(segment["velocity"])
+    if len(q) < 2 or not np.allclose(q[-1], joint_goal, rtol=0, atol=1e-3):
+        return "joint_goal_mismatch"
+    limits = motion.kinematics.config.kinematics_config.joint_limits
+    indices = [limits.joint_names.index(name) for name in planner.active_joints_name]
+    dt = float(motion.trajopt_solver.config.interpolation_dt)
+    if not np.isfinite(dt) or dt <= 0:
+        return "invalid_interpolation_dt"
+    # Check both reported and implied joint speeds. Some ARX URDFs contain
+    # placeholder speed limits, so also reject jumps over 0.05 rad per sample.
+    delta = np.diff(q, axis=0)
+    if np.max(np.abs(delta)) > 0.05:
+        return "discontinuous_joint_path"
+    for values, bounds in ((q, limits.position), (qd, limits.velocity), (delta / dt, limits.velocity)):
+        low, high = bounds.detach().cpu().numpy()[:, indices]
+        if not ((values >= low - 1e-5) & (values <= high + 1e-5)).all():
+            return "joint_path_out_of_bounds"
+
+    state = motion.compute_kinematics(planner._build_joint_state(q[-1]))
+    poses = [p.get_link_pose(planner.ee_link).get_pose_vector().detach().cpu().numpy().reshape(-1)
+             for p in (goal, state.tool_poses)]
+    if any(p.shape != (7,) or not np.isfinite(p).all() for p in poses):
+        return "invalid_tool_pose"
+    desired, actual = np.asarray(poses, dtype=float)
+    norms = np.linalg.norm([desired[3:], actual[3:]], axis=1)
+    if not np.allclose(norms, 1.0, rtol=0, atol=1e-3):
+        return "invalid_tool_rotation"
+    dot = abs(np.dot(desired[3:], actual[3:]) / np.prod(norms))
+    pos = float(np.linalg.norm(desired[:3] - actual[:3]))
+    rot = float(2 * np.arccos(min(1.0, dot)))
+    trial.update(position_error_m=pos, rotation_error_rad=rot)
+    cfg = motion.trajopt_solver.config
+    if not (pos < cfg.position_tolerance and rot < cfg.orientation_tolerance):
+        return "tool_pose_mismatch"
+    return None
+
+
+def _plan_to_ik(planner, start, ik_seeds, diagnostics):
+    """Try at most two distinct successful IK branches with cuRobo's joint planner."""
+    report = diagnostics["joint_fallback"] = {
+        "status": "failed", "ik_solutions": len(ik_seeds), "attempts": [],
+    }
+    names = planner.motion_planner.ik_solver.joint_names
+    indices = [names.index(name) for name in planner.active_joints_name]
+    goals = [(row[indices], pose) for row, pose in ik_seeds]
+    tried = []
+    for joint_goal, goal in sorted(goals, key=lambda item: np.linalg.norm(item[0] - start)):
+        if any(np.max(np.abs(other - joint_goal)) < 0.05 for other in tried):
+            continue
+        tried.append(joint_goal)
+        trial = {"status": "failed"}
+        report["attempts"].append(trial)
+        result = planner.plan_joint(start, joint_goal)
+        if result["status"] != "Success":
+            trial["reason"] = "joint_planning_failed"
+        else:
+            segment = _checked_trajectory(result, start, diagnostics)
+            reason = segment.get("reason") or _check_joint_path(planner, segment, joint_goal, goal, trial)
+            if not reason:
+                report["status"] = trial["status"] = "success"
+                return segment
+            trial["reason"] = reason
+        if len(tried) >= 2:
+            break
+    return None
+
+
+def plan_segment(planner, start, target, base_pose, *, allow_joint_fallback=False):
+    motion = planner.motion_planner
+    ik, optimization = [], []
+    diagnostics = {"ik_attempts": ik, "trajectory_optimization_attempts": optimization}
+    ik_seeds = [] if allow_joint_fallback else None
+    with trace_solver(motion.ik_solver, ik, ik_seeds), trace_solver(motion.trajopt_solver, optimization):
+        result = planner.plan_path(start, target, real_robot_pose=base_pose)
+    if result["status"] == "Success":
+        return _checked_trajectory(result, start, diagnostics)
+    if ik and not any(attempt["successful_seeds"] for attempt in ik):
+        reason = "no_collision_aware_ik_solution"
+    elif optimization and not any(attempt["successful_seeds"] for attempt in optimization):
+        reason = "trajectory_optimization_failed"
+        if allow_joint_fallback:
+            # Same aligned collision world. Caller rechecks the returned path
+            # against the original robot model, tabletop, and full PhysX scene.
+            segment = _plan_to_ik(planner, start, ik_seeds, diagnostics)
+            if segment is not None:
+                return segment
+    else:
+        reason = "planner_returned_no_path"
+    return {"status": "failed", "reason": reason, "diagnostics": diagnostics}
 
 
 def recheck_segment(segment, planner, validator, alignment, mount_spheres):

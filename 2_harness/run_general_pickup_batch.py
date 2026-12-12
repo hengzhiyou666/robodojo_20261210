@@ -1,6 +1,7 @@
-"""Run ten General Pickup layouts in one Isaac Sim session."""
+"""Run a range or selection of General Pickup layouts in one Isaac Sim session."""
 
 import argparse
+from hashlib import sha256
 import json
 import math
 from pathlib import Path
@@ -14,36 +15,58 @@ from run_general_pickup import PROJECT, arm_names, log, require_runtime, round_r
 
 EVAL_SEED = 1
 ROUND_COUNT = 10
+STRATEGY = "multiview"
 
 
-def load_cases(layout_dir):
-    layouts = [layout_dir / f"general_pickup_{index}.json" for index in range(ROUND_COUNT)]
+def select_layouts(*, start=None, count=None, layouts=None):
+    if layouts is not None:
+        if start is not None or count is not None:
+            raise ValueError("--layouts 不能与 --start-layout 或 --count 同时使用")
+        values = [item.strip() for item in layouts.split(",")]
+        if not all(item.isdecimal() for item in values):
+            raise ValueError("--layouts 需要用逗号分隔的非负整数")
+        ids = [int(item) for item in values]
+        if len(set(ids)) != len(ids):
+            raise ValueError("--layouts 包含重复布局编号")
+        # SeedManager sorts filenames by the numeric suffix, then assigns queue indices.
+        return sorted(ids)
+    start = 0 if start is None else start
+    count = ROUND_COUNT if count is None else count
+    if start < 0 or count <= 0:
+        raise ValueError("--start-layout 不能为负数，--count 必须大于零")
+    return range(start, start + count)
+
+
+def load_cases(layout_dir, layout_ids=range(ROUND_COUNT)):
+    layouts = []
     cases = []
-    for index, path in enumerate(layouts):
-        scene = json.loads(path.read_text(encoding="utf-8"))
+    for queue_index, layout_id in enumerate(layout_ids):
+        path = layout_dir / f"general_pickup_{layout_id}.json"
+        data = path.read_bytes()
+        scene = json.loads(data)
         target, = (record for records in scene["Rigid"].values() for record in records
                    if record.get("label") == "target")
         position = target["default_pos"]
         if len(position) != 3 or not all(map(math.isfinite, position)):
-            raise ValueError(f"布局 {index} 的目标位置无效")
-        cases.append({"round": index + 1, "layout": index, "target": target["category"],
+            raise ValueError(f"布局 {layout_id} 的目标位置无效")
+        layouts.append(path)
+        cases.append({"round": queue_index + 1, "queue_index": queue_index,
+                      "layout": layout_id, "layout_file": path.name,
+                      "layout_sha256": sha256(data).hexdigest(), "target": target["category"],
                       "initial_xyz_m": position})
-    if len({case["target"] for case in cases}) != ROUND_COUNT:
-        raise ValueError("当前资产中这十个布局的目标类别有重复")
-    if len({tuple(case["initial_xyz_m"][:2]) for case in cases}) != ROUND_COUNT:
-        raise ValueError("当前资产中这十个布局的目标 XY 位置有重复")
     return layouts, cases
 
 
 def summarize(run_dir, cases, elapsed, error):
     rounds = []
     for case in cases:
-        path = round_report_path(run_dir, case["layout"])
+        path = round_report_path(run_dir, case["queue_index"])
         row = {**case, "status": "no_report"}
         if path.is_file():
             try:
                 report = json.loads(path.read_text(encoding="utf-8"))
-                if report["layout"] != case["layout"] or type(report["passed"]) is not bool:
+                if (report["layout"] != case["layout"] or report["queue_index"] != case["queue_index"]
+                        or type(report["passed"]) is not bool):
                     raise ValueError("回合报告与计划布局不匹配")
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 row["error"] = str(exc)
@@ -54,7 +77,7 @@ def summarize(run_dir, cases, elapsed, error):
                            robodojo_success=report.get("robodojo_success"), video=report.get("video"),
                            error=report.get("error"))
         rounds.append(row)
-    return {"task": "general_pickup", "seed": EVAL_SEED, "total": len(cases),
+    return {"task": "general_pickup", "strategy": STRATEGY, "seed": EVAL_SEED, "total": len(cases),
             "passed": sum(row["status"] == "passed" for row in rounds),
             "failed": sum(row["status"] == "failed" for row in rounds),
             "no_report": sum(row["status"] == "no_report" for row in rounds),
@@ -69,20 +92,27 @@ def print_summary(summary, path):
         height = row.get("minimum_hold_rise_m")
         rise = f" · 保持期间最低抬升 {height * 1000:.1f} mm" if height is not None else ""
         reason = f" · {row['error']}" if row.get("error") else ""
-        log(f"第 {row['round']:02d} 轮 · {row['target']} · {labels[row['status']]} · "
+        log(f"第 {row['round']:02d} 轮 · 布局 {row['layout']} · {row['target']} · {labels[row['status']]} · "
             f"{arm_names(row)}{rise}{reason}")
     log(f"汇总报告 · {path}")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--list", action="store_true", help="预览十轮目标和位置，无需启动仿真")
+    parser.add_argument("--start-layout", type=int, help="连续评测的起始布局编号，默认 0")
+    parser.add_argument("--count", type=int, help=f"连续评测的布局数量，默认 {ROUND_COUNT}")
+    parser.add_argument("--layouts", help="指定布局编号，如 1,5,12，按官方编号升序评测")
+    parser.add_argument("--list", action="store_true", help="预览选中布局的目标和位置，无需启动仿真")
     parser.add_argument("--headless", action="store_true", help="只录制画面，省略 Isaac Sim 窗口")
     parser.add_argument("--verbose", action="store_true", help="终端同时显示仿真的原始日志")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    try:
+        layout_ids = select_layouts(start=args.start_layout, count=args.count, layouts=args.layouts)
+    except ValueError as exc:
+        parser.error(str(exc))
     layout_dir = PROJECT / "3_benchmark/RoboDojo/Assets/Eval_Layout/RoboDojo/arx_x5" / str(EVAL_SEED)
     try:
-        layouts, cases = load_cases(layout_dir)
+        layouts, cases = load_cases(layout_dir, layout_ids)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(1, f"[pickup] 无法读取第 {EVAL_SEED} 组官方布局 · {exc}\n")
     if args.list:
@@ -97,7 +127,8 @@ def main():
     runs_dir.mkdir(exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix="robodojo_pickup_batch_", dir=runs_dir))
     plan = run_dir / "plan.json"
-    plan.write_text(json.dumps({"seed": EVAL_SEED, "rounds": cases}, ensure_ascii=False, indent=2) + "\n",
+    plan.write_text(json.dumps({"seed": EVAL_SEED, "strategy": STRATEGY, "rounds": cases},
+                               ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8")
     log(f"General Pickup · {len(cases)} 轮 · 官方布局组 {EVAL_SEED} · {run_dir}")
     started = time.monotonic()

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 import numpy as np
+from scipy.spatial import ConvexHull, QhullError
 from scipy.spatial.transform import Rotation
 
 from align_table import run_bottle_episode
@@ -57,7 +58,43 @@ def collect_hits(query, *args):
     return hits
 
 
-def finger_box(stage, path):
+def hull_boxes(vertices, slices=8):
+    """Conservatively cover a convex collision hull with boxes along its longest axis."""
+    low, high = vertices.min(axis=0), vertices.max(axis=0)
+    whole_box = ((low + high) / 2, np.maximum((high - low) / 2, 1e-5))
+    try:
+        hull = ConvexHull(vertices)
+    except QhullError:
+        return [whole_box]
+    axis = int(np.argmax(high - low))
+    limits = np.linspace(low[axis], high[axis], slices + 1)
+    edges = np.concatenate((hull.simplices[:, :2], hull.simplices[:, 1:], hull.simplices[:, [0, 2]]))
+    edges = np.unique(np.sort(edges, axis=1), axis=0)
+    start, end = vertices[edges[:, 0]], vertices[edges[:, 1]]
+    delta = end - start
+    edge_min, edge_max = np.minimum(start[:, axis], end[:, axis]), np.maximum(start[:, axis], end[:, axis])
+
+    # Clipping by a pair of planes creates new vertices at intersections with
+    # hull edges. Including them keeps each box enclosing the entire slice.
+    sections = []
+    for level in limits:
+        intersects = (edge_min < level) & (level < edge_max)
+        ratios = (level - start[intersects, axis]) / delta[intersects, axis]
+        sections.append(start[intersects] + delta[intersects] * ratios[:, None])
+
+    boxes = []
+    for index, (left, right) in enumerate(zip(limits[:-1], limits[1:], strict=True)):
+        inside = (vertices[:, axis] >= left) & (vertices[:, axis] <= right)
+        points = np.concatenate((vertices[inside], sections[index], sections[index + 1]))
+        if len(points) == 0:
+            return [whole_box]
+        lo, hi = points.min(axis=0), points.max(axis=0)
+        boxes.append(((lo + hi) / 2, np.maximum((hi - lo) / 2, 1e-5)))
+    return boxes
+
+
+def finger_box(stage, path, *, refine=False):
+    """Cover the actual collision hull in the link frame, including empty corners only in the broad phase."""
     from pxr import Usd, UsdGeom, UsdPhysics
 
     cache = UsdGeom.XformCache()
@@ -83,7 +120,12 @@ def finger_box(stage, path):
     low, high = points.min(axis=0), points.max(axis=0)
     if not np.isfinite(points).all() or np.any(high <= low):
         raise ValueError(f"夹指碰撞网格尺寸无效 {path}")
-    return (low + high) / 2, (high - low) / 2
+    center, half = (low + high) / 2, (high - low) / 2
+    if refine:
+        # 86 mm X5 fingers taper at the tip. Slice the convex hull, not
+        # just the point samples: every cross-section stays covered.
+        return center, half, hull_boxes(points, slices=16)
+    return center, half
 
 
 def verify_scene_queries(task_env, query, table, other_arm_root):
@@ -143,30 +185,41 @@ def first_overlap(query, spheres, sphere_links, tool_poses, fingers, roots, arm_
                   allowed_pairs=()):
     import carb
 
-    for waypoint, (row, world_from_tool) in enumerate(zip(spheres, tool_poses)):
-        contacts = []
+    def blocked(link, sphere, hits):
+        found = []
+        for collision, body in sorted(hits):
+            if under(collision, arm_root) or under(body, arm_root):
+                continue
+            obstacle = next((label for label, root in roots.items()
+                             if under(collision, root) or under(body, root)), "other_scene_collider")
+            if (link, obstacle) not in allowed_pairs:
+                found.append({"link": link, "sphere_index": sphere, "obstacle": obstacle,
+                              "collision_path": collision, "rigid_body_path": body})
+        return found
+
+    def check_box(link, pose, rotation, center, half):
+        world_center = pose[:3, :3] @ center + pose[:3, 3]
+        hits = collect_hits(query.overlap_box, carb.Float3(*half), carb.Float3(*world_center), rotation)
+        return blocked(link, None, hits)
+
+    for waypoint, (row, world_from_tool) in enumerate(zip(spheres, tool_poses, strict=True)):
+        found = []
         for sphere, (x, y, z, radius) in enumerate(row):
             link = sphere_links[sphere]
             if radius <= 0 or link == base_link:
                 continue
             hits = collect_hits(query.overlap_sphere, radius, carb.Float3(x, y, z))
-            contacts.extend((link, sphere, pair) for pair in sorted(hits))
-        for link, (tool_from_finger, center, half) in fingers.items():
+            found.extend(blocked(link, sphere, hits))
+        for link, (tool_from_finger, center, half, *detail) in fingers.items():
             pose = world_from_tool @ tool_from_finger
-            world_center = pose[:3, :3] @ center + pose[:3, 3]
-            xyzw = Rotation.from_matrix(pose[:3, :3]).as_quat()
-            hits = collect_hits(query.overlap_box, carb.Float3(*half), carb.Float3(*world_center), carb.Float4(*xyzw))
-            contacts.extend((link, None, pair) for pair in sorted(hits))
-        found = []
-        for link, sphere, (collision, body) in contacts:
-            if under(collision, arm_root) or under(body, arm_root):
-                continue
-            obstacle = next((label for label, root in roots.items()
-                             if under(collision, root) or under(body, root)), "other_scene_collider")
-            if (link, obstacle) in allowed_pairs:
-                continue
-            found.append({"link": link, "sphere_index": sphere, "obstacle": obstacle,
-                          "collision_path": collision, "rigid_body_path": body})
+            rotation = carb.Float4(*Rotation.from_matrix(pose[:3, :3]).as_quat())
+            contacts = check_box(link, pose, rotation, center, half)
+            if contacts and detail and detail[0]:
+                for sub_center, sub_half in detail[0]:
+                    contacts = check_box(link, pose, rotation, sub_center, sub_half)
+                    if contacts:
+                        break
+            found.extend(contacts)
         if found:
             return {"checked_waypoints": waypoint + 1, "first_overlap_index": waypoint, "hits": found}
     return {"checked_waypoints": len(spheres), "first_overlap_index": None, "hits": []}

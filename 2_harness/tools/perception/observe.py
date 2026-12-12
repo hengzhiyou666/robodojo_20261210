@@ -41,6 +41,15 @@ def observe(ctx, camera):
     if camera not in PICKUP_CAMERAS:
         raise ValueError(f"可用相机为 {', '.join(PICKUP_CAMERAS)}")
 
+    previous = ctx.observation
+    if (previous and previous["physics_steps"] == _physics_steps(ctx)
+            and previous["camera"] == camera and "capture" in previous
+            and "unavailable" not in previous["capture"]):
+        previous["model_image"] = previous["preview"]
+        ctx.log(f"observe · 物理步未变化，复用 {previous['id']} 的同步画面")
+        return {**previous["capture"], "cached": True,
+                "hint": "Identical view. No physics step has elapsed. Repeating observe will not change the scene."}
+
     # get_obs also synchronizes the rendered frame. Never advance it between cameras.
     frame = ctx.task_env.get_obs()
     observation_root = ctx.run_dir / "observations"
@@ -77,4 +86,5 @@ def observe(ctx, camera):
               "width": width, "height": height}
     if errors:
         result["unavailable"] = errors
+    ctx.observation["capture"] = result.copy()
     return result

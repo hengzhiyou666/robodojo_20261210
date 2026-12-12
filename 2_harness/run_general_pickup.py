@@ -24,8 +24,8 @@ def log(message):
     print(f"[pickup] {message}", flush=True)
 
 
-def round_report_path(batch_dir, layout_id):
-    return batch_dir / f"round_{layout_id + 1:02d}" / "pickup.json"
+def round_report_path(batch_dir, queue_index):
+    return batch_dir / f"round_{queue_index + 1:02d}" / "pickup.json"
 
 
 def arm_names(report):
@@ -54,7 +54,7 @@ class PickupContext:
     playback: object | None = None
     grasp_arm: str | None = None
     grasp_object_id: str | None = None
-    last_grasp: dict | None = None
+    last_grasp: object | None = None
     passed: bool = False
 
     log = staticmethod(log)
@@ -69,6 +69,7 @@ class PickupContext:
         env.pop("PYTHONPATH", None)
         env["ROBODOJO_PICKUP_WORKER"] = "1"
         path = self.run_dir / "grasp_worker.log"
+        offset = path.stat().st_size if path.exists() else 0
         with path.open("ab") as worker_log, subprocess.Popen(
             list(map(str, command)), cwd=self.project, env=env, stdout=worker_log, stderr=subprocess.STDOUT,
         ) as worker:
@@ -87,7 +88,11 @@ class PickupContext:
                     except subprocess.TimeoutExpired:
                         worker.kill()
             if worker.returncode:
-                raise RuntimeError(f"GraspGenX 退出码 {worker.returncode}，详见 {path}")
+                with path.open("rb") as stream:
+                    stream.seek(max(offset, path.stat().st_size - 4096))
+                    tail = stream.read().decode("utf-8", errors="replace").strip().splitlines()
+                cause = tail[-1][-350:] if tail else "本次运行没有产生错误日志"
+                raise RuntimeError(f"GraspGenX 退出码 {worker.returncode}，{cause}，详见 {path}")
 
 
 def run_episode(task_env, run_dir, report):
@@ -100,9 +105,11 @@ def run_episode(task_env, run_dir, report):
     if not isinstance(instruction, str) or not instruction.strip():
         raise ValueError("RoboDojo 未提供可用的当局任务指令")
     # A one-file evaluation queue is numbered 0 by SeedManager, even for layout 8.
-    layout_id = int(os.environ.get("ROBODOJO_PICKUP_LAYOUT", task_env.current_env_seed_map[0]))
+    layout_id = report.get("layout")
+    if layout_id is None:
+        layout_id = int(os.environ.get("ROBODOJO_PICKUP_LAYOUT", task_env.current_env_seed_map[0]))
     report.update(task="general_pickup", layout=layout_id, instruction=instruction,
-                  tool_trace=str(run_dir / "tool_trace.jsonl"))
+                  strategy="multiview", max_turns=36, tool_trace=str(run_dir / "tool_trace.jsonl"))
     log(f"RoboDojo 指令：{instruction}")
     (run_dir / "instruction.txt").write_text(instruction, encoding="utf-8")
     gui = os.environ.get("ROBODOJO_PICKUP_GUI") == "1"
@@ -125,7 +132,7 @@ def run_episode(task_env, run_dir, report):
     try:
         with model:
             log("Qwen 读取任务，开始逐轮选择工具")
-            result = run_tool_loop(ctx, pickup_registry())
+            result = run_tool_loop(ctx, pickup_registry(), max_turns=report["max_turns"])
         report.update(passed=ctx.passed, qwen_turns=result["turns"], qwen_summary=result["summary"])
     finally:
         finalize_video(ctx)
@@ -143,13 +150,16 @@ def eval_one_episode(TASK_ENV, model_client):
     report = {"passed": False}
     batch_size = int(os.environ.get("ROBODOJO_PICKUP_BATCH_SIZE", "0"))
     if batch_size:
-        layout_id = int(TASK_ENV.current_env_seed_map[0])
-        if not 0 <= layout_id < batch_size:
-            raise ValueError(f"布局 {layout_id} 超出本批次范围")
-        output = round_report_path(output.parent, layout_id)
+        queue_index = int(TASK_ENV.current_env_seed_map[0])
+        cases = json.loads(output.read_text(encoding="utf-8"))["rounds"]
+        if (len(cases) != batch_size or not 0 <= queue_index < batch_size
+                or cases[queue_index]["queue_index"] != queue_index):
+            raise ValueError(f"仿真队列序号 {queue_index} 与评测计划不匹配")
+        layout_id = cases[queue_index]["layout"]
+        output = round_report_path(output.parent, queue_index)
         output.parent.mkdir(exist_ok=True)
-        report["layout"] = layout_id
-        log(f"━━━━━━━━ 第 {layout_id + 1:02d}/{batch_size:02d} 轮 · 布局 {layout_id} ━━━━━━━━")
+        report.update(queue_index=queue_index, layout=layout_id)
+        log(f"━━━━━━━━ 第 {queue_index + 1:02d}/{batch_size:02d} 轮 · 布局 {layout_id} ━━━━━━━━")
     try:
         run_episode(TASK_ENV, output.parent, report)
     except (OSError, RuntimeError, ValueError, KeyError) as exc:
@@ -165,7 +175,7 @@ def eval_one_episode(TASK_ENV, model_client):
         output.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         if batch_size:
             status = "通过" if report["passed"] else "未通过"
-            log(f"第 {layout_id + 1:02d}/{batch_size:02d} 轮{status} · {arm_names(report)}")
+            log(f"第 {queue_index + 1:02d}/{batch_size:02d} 轮{status} · 布局 {layout_id} · {arm_names(report)}")
         log(f"报告 · {output}")
 
 

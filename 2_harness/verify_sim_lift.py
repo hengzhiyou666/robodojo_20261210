@@ -7,13 +7,13 @@ from pathlib import Path
 from subprocess import CalledProcessError
 
 import numpy as np
-from scipy.spatial import ConvexHull, QhullError
 from scipy.spatial.transform import Rotation
 
 from align_table import align_table, run_bottle_episode
 from check_motion import (fixed_table_mount_spheres, plan_segment, recheck_segment,
                           start_table_contacts, temporarily_mask_mount_spheres)
-from check_scene_clearance import collect_hits, finger_box, first_overlap, path_geometry, under
+from check_scene_clearance import (collect_hits, finger_box, first_overlap, hull_boxes as payload_boxes,
+                                   path_geometry, under)
 from replay_open_approach import bottle_positions, head_frame
 from verify_sim_gripper_close import contact_loads, finger_loads, load_inputs, reproduce_close
 
@@ -37,41 +37,6 @@ def read_close(path, rgbd):
 
 def transform_points(pose, points):
     return points @ pose[:3, :3].T + pose[:3, 3]
-
-
-def payload_boxes(vertices, slices=8):
-    """Conservatively cover a convex collision hull with boxes along its longest axis."""
-    low, high = vertices.min(axis=0), vertices.max(axis=0)
-    whole_box = ((low + high) / 2, np.maximum((high - low) / 2, 1e-5))
-    try:
-        hull = ConvexHull(vertices)
-    except QhullError:
-        return [whole_box]
-    axis = int(np.argmax(high - low))
-    limits = np.linspace(low[axis], high[axis], slices + 1)
-    edges = np.concatenate((hull.simplices[:, :2], hull.simplices[:, 1:], hull.simplices[:, [0, 2]]))
-    edges = np.unique(np.sort(edges, axis=1), axis=0)
-    start, end = vertices[edges[:, 0]], vertices[edges[:, 1]]
-    delta = end - start
-    edge_min, edge_max = np.minimum(start[:, axis], end[:, axis]), np.maximum(start[:, axis], end[:, axis])
-
-    # Clipping by a pair of planes creates new vertices at intersections with
-    # hull edges. Including them keeps each box enclosing the entire slice.
-    sections = []
-    for level in limits:
-        intersects = (edge_min < level) & (level < edge_max)
-        ratios = (level - start[intersects, axis]) / delta[intersects, axis]
-        sections.append(start[intersects] + delta[intersects] * ratios[:, None])
-
-    boxes = []
-    for index, (left, right) in enumerate(zip(limits[:-1], limits[1:], strict=True)):
-        inside = (vertices[:, axis] >= left) & (vertices[:, axis] <= right)
-        points = np.concatenate((vertices[inside], sections[index], sections[index + 1]))
-        if len(points) == 0:
-            return [whole_box]
-        lo, hi = points.min(axis=0), points.max(axis=0)
-        boxes.append(((lo + hi) / 2, np.maximum((hi - lo) / 2, 1e-5)))
-    return boxes
 
 
 def payload_scene_overlaps(query, pose, center, half, excluded, slices):
@@ -186,11 +151,13 @@ def plan_lift(task_env, arm, clearance, vertices, initial_bottle, minimum_comman
     for link, actual_q in zip(arm.gripper_finger_links, jaw_positions, strict=True):
         world_from_finger = pose_to_matrix(manager.get_link_pose(arm, link, env_idx_list=[0])[0])
         tool_from_finger = np.linalg.solve(initial_tool, world_from_finger)
-        center, half = finger_box(task_env.sim.scene.stage, finger_paths[link])
+        center, half, sections = finger_box(task_env.sim.scene.stage, finger_paths[link], refine=True)
         # The ARX X5 fingers translate inward along opposite tool-Y axes.
         inward = np.array([0., -np.sign(tool_from_finger[1, 3]), 0.])
         stroke = tool_from_finger[:3, :3].T @ inward * max(0., actual_q - minimum_command)
-        fingers[link] = (tool_from_finger, center + stroke / 2, half + np.abs(stroke) / 2)
+        # Each section must also cover any remaining inward travel while holding.
+        swept = [(c + stroke / 2, h + np.abs(stroke) / 2) for c, h in sections]
+        fingers[link] = (tool_from_finger, center + stroke / 2, half + np.abs(stroke) / 2, swept)
     overlap = first_overlap(query, spheres, links, tool, fingers, roots, arm_root, arm.base_link,
                             allowed_pairs={(link, label) for link in fingers})
     if overlap["hits"]:

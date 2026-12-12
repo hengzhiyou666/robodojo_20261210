@@ -45,7 +45,26 @@ def table_clearance(grasps, mesh_vertices, alignment, pregrasp_distance_m):
     return np.minimum(grasp_height, pregrasp_height)
 
 
-def adjust_tabletop_grasps(grasps, clearance, points_world, mesh_vertices, alignment, sweep_volume):
+def _supported_tip_grasp(local_points, lower, upper, tip, center_x):
+    """Check both sides of a thin part inside the shared distal finger strip."""
+    # The end of the X5 finger is narrower than the nominal sweep volume.
+    left, right = tip[tip[:, 0] < center_x], tip[tip[:, 0] > center_x]
+    if not len(left) or not len(right):
+        return False
+    y_min = max(lower[1], left[:, 1].min(), right[:, 1].min())
+    y_max = min(upper[1], left[:, 1].max(), right[:, 1].max())
+    x, y, z = local_points.T
+    strip = (y >= y_min) & (y <= y_max) & (z >= lower[2])
+    # Check the aperture before clipping. A wide surface can otherwise appear
+    # to fit just because its outer samples were discarded.
+    if np.any(strip & ((x < lower[0]) | (x > upper[0]))):
+        return False
+    supported = x[strip & (z <= upper[2])]
+    return np.count_nonzero(supported < center_x) >= 4 and np.count_nonzero(supported > center_x) >= 4
+
+
+def adjust_tabletop_grasps(grasps, clearance, points_world, mesh_vertices, alignment, sweep_volume,
+                           *, sources=None, fingertip_depth=None):
     """Raise near-table top grasps when the measured object still fits between the fingers."""
     margin = 0.0015  # m, clearance after rounding and tabletop calibration
     table = np.asarray(alignment["table_pose_world"], dtype=float)
@@ -57,12 +76,13 @@ def adjust_tabletop_grasps(grasps, clearance, points_world, mesh_vertices, align
     if len(points) < 8:
         return adjusted, shifts
 
-    # The observed height bounds the correction. Larger penetrations require a
-    # different grasp instead of moving the gripper away from the object.
+    # Keep the normal adjustment bounded by the observed height.
     extent, center = np.asarray(sweep_volume, dtype=float).reshape(2, 3)
-    maximum_raise = min(float(np.quantile(heights, 0.95) - margin), float(extent[2] / 3))
+    height = float(np.quantile(heights, 0.95))
+    maximum_raise = min(height - margin, float(extent[2] / 3))
     needed = margin - clearance
-    top_down = grasps[:, :3, 2] @ normal < -0.90
+    approach = grasps[:, :3, 2] @ normal
+    top_down = approach < -0.90
     eligible = np.flatnonzero(top_down & (needed > 0) & (needed <= maximum_raise))
     lower, upper = center - extent / 2, center + extent / 2
     # The collision mesh reaches beyond the nominal GraspGenX fingertip.
@@ -74,6 +94,30 @@ def adjust_tabletop_grasps(grasps, clearance, points_world, mesh_vertices, align
         if np.count_nonzero(within) >= 8:
             adjusted[index, :3, 3] = position
             shifts[index] = needed[index]
+    if shifts.any() or np.any(clearance >= 0) or sources is None or fingertip_depth is None:
+        return adjusted, shifts
+
+    # GraspMoE anchors its OBB poses at the *nominal* tip (143 mm on X5).
+    # The mesh reaches ~158 mm. On very thin parts even its shallowest top
+    # pose therefore intersects the table by more than the object's height.
+    mesh_depth = float(mesh_vertices[:, 2].max())
+    overhang = mesh_depth - float(fingertip_depth)
+    if not 2 * margin < height < overhang:
+        return adjusted, shifts
+    vertical = np.isclose(approach, -1.0, atol=1e-6, rtol=0)
+    limit = min(overhang, float(extent[2] / 3))
+    recoverable = (np.asarray(sources) == "obb") & vertical & (needed <= limit)
+    upper[2] = mesh_depth - margin
+    tip = mesh_vertices[mesh_vertices[:, 2] >= upper[2]]
+    for index in np.flatnonzero(recoverable):
+        # Round outward, as GraspGenX returns float32 transforms.
+        position = grasps[index, :3, 3] + (needed[index] + 1e-6) * normal
+        local_points = (points - position) @ grasps[index, :3, :3]
+        if _supported_tip_grasp(local_points, lower, upper, tip, center[0]):
+            adjusted[index, :3, 3] = position
+            shifts[index] = needed[index] + 1e-6
+    print(f"薄件指尖校正：表面高度 {height * 1000:.2f} mm，"
+          f"{np.count_nonzero(shifts)}/{np.count_nonzero(recoverable)} 个顶抓有双侧点云支撑", flush=True)
     return adjusted, shifts
 
 
@@ -89,6 +133,11 @@ def link6_candidates(
     if clearance is not None:
         clear = np.isfinite(clearance) & (clearance >= 0)
         print(f"桌面几何筛选: {int((valid & clear).sum())}/{int(valid.sum())} 个候选通过", flush=True)
+        finite = valid & np.isfinite(clearance)
+        if finite.any() and not (valid & clear).any():
+            penetration_mm = -1000 * float(np.max(clearance[finite]))
+            raise ValueError(f"没有候选通过位姿和桌面几何筛选，"
+                             f"最浅的夹爪碰撞网格仍穿入桌面 {penetration_mm:.2f} mm")
         valid &= clear
     if not valid.any():
         raise ValueError("没有候选通过位姿和桌面几何筛选" if clearance is not None else "GraspGenX 没有返回有效候选")
@@ -167,8 +216,10 @@ def generate_grasp_pose(points_world, *, top_k=10, pregrasp_distance_m=0.06, pla
         vertices = np.asarray(mesh.vertices)
         clearance = table_clearance(grasps, vertices, alignment, pregrasp_distance_m)
         if adjust_tabletop:
-            grasps, table_shifts = adjust_tabletop_grasps(grasps, clearance, points_world, vertices, alignment,
-                                                         gripper.sweep_volume)
+            grasps, table_shifts = adjust_tabletop_grasps(
+                grasps, clearance, points_world, vertices, alignment, gripper.sweep_volume,
+                sources=sources, fingertip_depth=gripper.depth,
+            )
             if table_shifts.any():
                 clearance = table_clearance(grasps, vertices, alignment, pregrasp_distance_m)
             print(f"桌面自适应修正：{int(np.count_nonzero(table_shifts))} 个顶抓候选", flush=True)

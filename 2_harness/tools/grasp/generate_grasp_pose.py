@@ -18,6 +18,7 @@ from tools.perception.measure_object import save_cloud
 
 from .pose_ik import endpoint_ik_mask
 from .reach import candidate_arm_options, read_arm_geometry
+from .scene_screen import screen_grasps
 
 
 def _view_hits(ctx, points, rgbd_path):
@@ -78,7 +79,7 @@ def _footprint_center(xy):
     return np.average(xy, axis=0, weights=1.0 / counts[index])
 
 
-def _pinch_geometry(surface, wrist, heading, grip_center, footprint_center):
+def _pinch_geometry(surface, wrist, heading, grip_center, footprint_center, gripper_depth, *, side_margin=0.0):
     # ARX X5: link6 +X along fingers, Y closes, Z across the 16 mm pad.
     # Use the 85 mm open sweep and the contact depth from the X5 profile/mesh.
     finger_points = (surface - wrist) @ heading
@@ -88,11 +89,14 @@ def _pinch_geometry(surface, wrist, heading, grip_center, footprint_center):
         return None
     # Measure before clipping to the aperture; otherwise a wide handle can look narrow.
     lo, hi = np.quantile(strip[:, 1], [0.05, 0.95])
-    if not (-0.0425 <= lo < 0 < hi <= 0.0425):
+    if not (-0.0425 <= lo < -side_margin and side_margin < hi <= 0.0425):
         return None
     width = float((hi - lo) * 1000)
     distance = float(np.linalg.norm(grip_center[:2] - footprint_center) * 1000)
-    return {"grip_width_mm": width, "center_offset_mm": distance}
+    # In gripper X, a shallow pinch has all observed points out toward the
+    # fingertip. Prefer coverage extending behind the intended contact centre.
+    inside = max(0.0, (gripper_depth - np.quantile(strip[:, 0], 0.05)) * 1000)
+    return {"grip_width_mm": width, "center_offset_mm": distance, "pad_engagement_mm": float(inside)}
 
 
 def _visible_surface_normals(surface):
@@ -169,14 +173,14 @@ def _rank_taller_grasps(indexed, surface, table_pose, tabletop_frame, gripper_de
         pose = np.asarray(candidate["grasp_pose"], dtype=float)
         heading = tabletop_frame.T @ Rotation.from_quat(np.roll(pose[3:], -1)).as_matrix()
         wrist = (pose[:3] - table_pose[:3]) @ tabletop_frame
+        grip_center = wrist + gripper_depth * heading[:, 0]
         # Strongly vertical closing directions often pinch a rim from the top.
         contacts = (_opposed_contact_support(observed, normals, wrist, heading)
                     if height > 0 and abs(heading[2, 1]) <= 0.55 else None)
         if contacts is None:
-            fallback.append((rank, candidate, None))
+            fallback.append((rank, candidate, wrist, heading, grip_center))
             continue
         width, pairs = contacts
-        grip_center = wrist + gripper_depth * heading[:, 0]
         fraction = float((grip_center[2] - bottom) / height)
         center_offset = float(np.linalg.norm(grip_center[:2] - footprint_center) * 1000)
         # Compare centre offset, width, and vertical distance from mid-height
@@ -190,7 +194,23 @@ def _rank_taller_grasps(indexed, surface, table_pose, tabletop_frame, gripper_de
         preferred.append((key, rank, {**candidate, **metrics}, None))
     ranked = [(rank, candidate, error) for _, rank, candidate, error in sorted(preferred)]
     shape = {"shape": "tall", "height_m": float(height), "supported_candidates": len(preferred)}
-    return ranked + fallback, shape
+    if not preferred and height > 0.016:
+        # An unusually narrow flat part can also enter this branch. Preserve
+        # the model order on such parts and whenever stronger support exists.
+        weak = []
+        for rank, candidate, wrist, heading, grip_center in fallback:
+            metrics = _pinch_geometry(observed, wrist, heading, grip_center, footprint_center, gripper_depth,
+                                      side_margin=0.002)
+            # Prefer visible geometry straddling the closing axis within the
+            # aperture. This is a cue, not confirmed contact or a filled gap.
+            cost = 0
+            if metrics:
+                cost = metrics["center_offset_mm"] + metrics["grip_width_mm"] / 4
+                cost += 40 * (1 - np.clip(candidate["score"], 0, 1))
+            key = (metrics is None, round(cost), -candidate["score"], rank)
+            weak.append((key, rank, candidate))
+        return [(rank, candidate, None) for _, rank, candidate in sorted(weak)], shape
+    return ranked + [(rank, candidate, None) for rank, candidate, *_ in fallback], shape
 
 
 def rank_candidates(candidates, points, table, gripper_depth, *, arm_options=None):
@@ -216,6 +236,7 @@ def rank_candidates(candidates, points, table, gripper_depth, *, arm_options=Non
         return _rank_taller_grasps(indexed, surface, table_pose, tabletop_frame, gripper_depth)
     elongated = spread[0] >= 2 * spread[1] and major_span > 0
     footprint_center = _footprint_center(surface[:, :2])
+    engagement_goal = np.clip((thickness * 1000 - 12) / 2, 0, 10)
     preferences = []
     for rank, candidate in indexed:
         pose = np.asarray(candidate["grasp_pose"], dtype=float)
@@ -233,12 +254,17 @@ def rank_candidates(candidates, points, table, gripper_depth, *, arm_options=Non
                 continue
         wrist = (pose[:3] - table_pose[:3]) @ tabletop_frame
         grip_center = wrist + gripper_depth * heading[:, 0]
-        metrics = _pinch_geometry(surface, wrist, heading, grip_center, footprint_center)
+        metrics = _pinch_geometry(surface, wrist, heading, grip_center, footprint_center, gripper_depth)
         if metrics is None:
             # Keep uncertain poses available after poses with bilateral depth support.
             cost = float(np.linalg.norm(grip_center[:2] - footprint_center) * 1000)
         else:
             cost = metrics["center_offset_mm"] + metrics["grip_width_mm"] / 2
+            # Penalize a pinch near the tips when the object is thick enough
+            # for the pads to engage further. Keep the preference modest on
+            # very thin parts, where a small absolute depth is expected.
+            cost += max(0, engagement_goal - metrics["pad_engagement_mm"])
+            cost += min(3.0, engagement_goal) * (1.0 - np.clip(candidate["score"], 0, 1))
             candidate = {**candidate, **metrics}
         # Sub-millimetre differences in the same pinch site do not distinguish wrist flips.
         key = (metrics is None, round(cost), -candidate["score"], rank)
@@ -323,6 +349,7 @@ def generate_grasp_pose(ctx, object_id):
     if vertices.ndim != 2 or vertices.shape[1] != 3 or len(vertices) < 4 or not np.isfinite(vertices).all():
         raise ValueError("目标缺少可用的碰撞网格")
     target_pose = bottle_pose(layout, target_label)
+    ctx.report.setdefault("target_start_world_m", target_pose[:3, 3].tolist())
 
     manager = ctx.task_env.robot_manager
     arm_models = {}
@@ -359,6 +386,19 @@ def generate_grasp_pose(ctx, object_id):
     ctx.log(f"双臂几何初筛：{in_range}/{len(candidates)} 个候选进入抓姿排序")
     if not in_range:
         raise ValueError("所有候选的预抓或抓取位置均超出相应机械臂的几何范围，可重新观察并生成候选")
+    screened, stats = screen_grasps(ctx, candidates, arm_options, target_label)
+    stats.update(object_id=object_id, physics_steps=physics_steps)
+    ctx.report.setdefault("endpoint_checks", []).append(stats)
+    for name, reason in stats["skipped_arms"].items():
+        ctx.log(f"跳过 {name} 夹指端点初筛，保留完整轨迹检查 · {reason}")
+    ctx.log(f"夹指端点初筛 · {stats['checked_pairs']} 组机械臂与抓姿中，"
+            f"{stats['blocked_pairs']} 组存在重叠，剩余 {stats['remaining_candidates']} 个候选")
+    # The nominal endpoint may differ slightly from the final IK solution.
+    # Never declare a whole object impossible based on this approximation.
+    if stats["remaining_candidates"]:
+        arm_options = screened
+    else:
+        ctx.log("端点初筛全部重叠，保留原候选，由完整轨迹复核决定是否可执行")
     ranked, shape = rank_candidates(candidates, points, alignment, depth, arm_options=arm_options)
     if shape:
         ctx.report["grasp_geometry"] = shape
@@ -380,6 +420,7 @@ def generate_grasp_pose(ctx, object_id):
             "ik_arms": [],
             "object_id": object_id,
             "physics_steps": physics_steps,
+            "preference": preference,
         }
         summary = {"candidate_id": candidate_id, "rank": preference, "score": round(candidate["score"], 3)}
         if "grip_width_mm" in candidate:

@@ -80,9 +80,10 @@ def _elapsed_ms(start_ns):
     return (perf_counter_ns() - start_ns + 500_000) // 1_000_000
 
 
-def run_tool_loop(context, registry, *, max_turns=24):
+def run_tool_loop(context, registry, *, max_turns=36):
     tools = [tool.spec() for tool in registry.values()]
     history = []
+    repeated_reads = 0
     with (context.run_dir / "tool_trace.jsonl").open("w", encoding="utf-8") as trace:
         for turn in range(1, max_turns + 1):
             observation = context.observation
@@ -137,6 +138,18 @@ def run_tool_loop(context, registry, *, max_turns=24):
                             else:
                                 reason = result.get("error", "工具未返回原因")
                                 context.log(f"{name}：执行失败，{reason} [{tool_ms}ms]")
+            repeated_reads = repeated_reads + 1 if result.get("cached") else 0
+            if repeated_reads:
+                result["repeated_reads"] = repeated_reads
+                # Recover the last actionable feedback without fabricating a model request.
+                for earlier in reversed(history):
+                    if (earlier["reply"] or {}).get("tool") in ("move_arm", "control_gripper", "check_motion"):
+                        prior = earlier["result"]
+                        result["last_motion_feedback"] = {
+                            key: prior[key] for key in ("error", "arm", "plan_id", "remaining_segments",
+                                                        "passed", "hint") if key in prior
+                        }
+                        break
             record = {"turn": turn, "reply": reply, "result": result}
             trace.write(json.dumps({**record, "raw": raw, "model_ms": model_ms, "tool_ms": tool_ms},
                                    ensure_ascii=False, allow_nan=False) + "\n")
@@ -144,4 +157,6 @@ def run_tool_loop(context, registry, *, max_turns=24):
             history.append(record)
             if finished:
                 return {"turns": turn, "summary": reply["summary"]}
+            if repeated_reads >= 5 and not context.passed:
+                raise RuntimeError(f"第 {turn} 轮停止，连续 {repeated_reads} 次只读取相同观测或检测缓存，未获得新信息")
     raise RuntimeError(f"Qwen 在 {max_turns} 轮内未完成经仿真验证的任务")

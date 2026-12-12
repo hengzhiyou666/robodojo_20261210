@@ -101,4 +101,4 @@ bash scripts/robodojo.sh doctor --task general_pickup --skip-policy
 cd "$project_root"
 ```
 
-本次配套资产的 `ASSET_VERSION.json` 为 `2026.12.01`。校验清单覆盖单轮默认布局与十轮批测的全部布局。实际资产保存在 `.cache/robodojo-snapshot/Assets`，`Assets` 链接指向该目录。移动工程后，在 RoboDojo 目录重新执行 `python utils/update_embodiment_config_path.py`，它会把本机路径写入 cuRobo 机器人配置。完成模型准备后，按 [README](../README.md) 启动单轮或十轮评测。
+本次配套资产的 `ASSET_VERSION.json` 为 `2026.12.01`。校验清单覆盖单轮默认布局与第 1 组的布局 0–29。实际资产保存在 `.cache/robodojo-snapshot/Assets`，`Assets` 链接指向该目录。移动工程后，在 RoboDojo 目录重新执行 `python utils/update_embodiment_config_path.py`，它会把本机路径写入 cuRobo 机器人配置。完成模型准备后，按 [README](../README.md) 启动单轮或批量评测。

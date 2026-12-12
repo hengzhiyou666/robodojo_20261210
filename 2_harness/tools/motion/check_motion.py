@@ -47,7 +47,7 @@ def _plan_open_paths(ctx, arm, goals, attempt, label=None):
     for link in arm.gripper_finger_links:
         world_finger = pose_to_matrix(manager.get_link_pose(arm, link, env_idx_list=[0])[0])
         fingers[link] = (np.linalg.solve(live_tool, world_finger),
-                         *finger_box(task_env.sim.scene.stage, f"{arm_root}/{link}"))
+                         *finger_box(task_env.sim.scene.stage, f"{arm_root}/{link}", refine=True))
     table_contacts = start_table_contacts(planner, q, alignment, arm.base_link)
     mounts = fixed_table_mount_spheres(manager, arm, planner, alignment, table_contacts)
     if table_contacts and not mounts:
@@ -58,8 +58,14 @@ def _plan_open_paths(ctx, arm, goals, attempt, label=None):
     for segment_name, goal in goals:
         attempt["stage"] = segment_name
         with temporarily_mask_mount_spheres(planner.motion_planner, mounts):
-            segment = plan_segment(planner, q, goal, base_pose)
+            segment = plan_segment(planner, q, goal, base_pose, allow_joint_fallback=segment_name == "pregrasp")
         segment = recheck_segment(segment, planner, validator, alignment, mounts)
+        diagnostics = segment.get("diagnostics", {})
+        attempt.setdefault("solver", {})[segment_name] = diagnostics
+        if "joint_fallback" in diagnostics:
+            retry = diagnostics["joint_fallback"]
+            outcome = "得到轨迹，继续检查场景" if segment["status"] == "success" else "未得到可用轨迹"
+            ctx.log(f"预抓位姿轨迹优化失败，改用 {len(retry['attempts'])} 个不同的关节解规划，{outcome}")
         if segment["status"] != "success":
             raise ValueError(f"{segment_name} 轨迹检查失败：{segment['reason']}")
 
@@ -133,22 +139,23 @@ def _check_target_pose(target, current):
         raise ValueError("目标相对生成抓姿时已移动，请重新观察、检测并生成抓姿")
 
 
-def _plan_pickup_lift(ctx, arm, clearance, vertices, current, aperture, attempt):
+def _plan_pickup_lift(ctx, arm, clearance, vertices, current, aperture, attempt, rise):
     manager = ctx.task_env.robot_manager
     base_xy = manager.get_link_pose(arm, arm.base_link, env_idx_list=[0])[0][:2]
     tool_xy = manager.get_link_pose(arm, arm.ee_link_name, env_idx_list=[0])[0][:2]
-    lateral = [(0.05, 0.0), (-0.05, 0.0), (0.0, 0.05), (0.0, -0.05)]
+    step = min(0.05, rise * 0.5)
+    lateral = [(step, 0.0), (-step, 0.0), (0.0, step), (0.0, -step)]
     lateral.sort(key=lambda xy: np.linalg.norm(tool_xy + np.asarray(xy) - base_xy))
     trials = []
     attempt["lift_trials"] = trials
     for dx, dy in [(0.0, 0.0), *lateral]:
-        offset = [dx, dy, ctx.lift_height_m]
+        offset = [dx, dy, rise]
         trial = {"offset_world_m": offset}
         trials.append(trial)
-        displacement = f"世界系 ΔXYZ = ({dx * 1000:+.0f}, {dy * 1000:+.0f}, {ctx.lift_height_m * 1000:+.0f}) mm"
+        displacement = f"世界系 ΔXYZ = ({dx * 1000:+.0f}, {dy * 1000:+.0f}, {rise * 1000:+.0f}) mm"
         try:
             q, qd, *_ = plan_lift(ctx.task_env, arm, clearance, vertices, current, aperture,
-                                  lift_m=ctx.lift_height_m, max_xy_m=0.012, xy_offset_m=(dx, dy))
+                                  lift_m=rise, max_xy_m=0.012, xy_offset_m=(dx, dy))
         except LiftPathError as exc:
             trial.update(status="failed", reason=str(exc))
             ctx.log(f"抬升规划：{displacement} 未通过，{exc}")
@@ -160,15 +167,39 @@ def _plan_pickup_lift(ctx, arm, clearance, vertices, current, aperture, attempt)
     raise ValueError(f"当前抓姿的 {len(trials)} 个抬升终点均未通过检查。{reasons}")
 
 
+def _untried_grasps(ctx, object_id, steps):
+    """Only suggest pairs from already evaluated IK pages at this exact scene state."""
+    tried = {(a.get("rank"), a["arm"]) for a in ctx.motion_attempts
+             if a["phase"] == "grasp" and a.get("physics_steps") == steps}
+    remaining = []
+    for cid, record in ctx.candidates.items():
+        if record["object_id"] != object_id or record["physics_steps"] != steps:
+            continue
+        for order, arm in enumerate(record["ik_arms"]):
+            if (cid, arm) not in tried:
+                remaining.append((record["preference"], order, cid, arm))
+    return [(cid, arm) for _, _, cid, arm in sorted(remaining)]
+
+
 def check_motion(ctx, phase, arm, candidate_id=None, object_id=None):
     """Only plan the requested phase. Nothing moves until move_arm."""
     robot = get_arm(ctx, arm)
-    attempt = {"arm": arm, "phase": phase}
+    attempt = {"arm": arm, "phase": phase, "physics_steps": physics_steps(ctx)}
     ctx.motion_attempts.append(attempt)
     try:
         return _check_and_store(ctx, phase, robot, candidate_id, attempt, object_id)
     except (ValueError, RuntimeError) as exc:
         attempt.update(status="failed", reason=str(exc))
+        if phase == "grasp" and "stage" in attempt:
+            target = attempt["object_id"]
+            available = _untried_grasps(ctx, target, attempt["physics_steps"])
+            if available:
+                choices = "、".join(f"candidate_id={cid} arm={name}" for cid, name in available[:3])
+                raise ValueError(f"{exc}。本轮尚未尝试的组合有 {choices}") from exc
+            batch = ctx.measurements[target]["grasp_batch"]
+            if batch["next_index"] < len(batch["candidates"]):
+                raise ValueError(f"{exc}。本页已试完，generate_grasp_pose 可查询 {target} 的下一批候选") from exc
+            raise ValueError(f"{exc}。当前候选已试完，可尝试不同观察位重新获取点云") from exc
         raise
 
 
@@ -196,7 +227,7 @@ def _check_and_store(ctx, phase, arm, candidate_id, attempt, requested_object):
             raise ValueError("生成抓姿后机械臂已移动，请重新观测、测量并生成抓姿")
         if requested_object is not None and requested_object != object_id:
             raise ValueError("抓姿与 object_id 不匹配")
-        attempt.update(rank=candidate_id, crosswise_error_deg=record["angle_error"])
+        attempt.update(rank=candidate_id, object_id=object_id, crosswise_error_deg=record["angle_error"])
         if arm.arm_name not in record["ik_arms"]:
             choices = "、".join(record["ik_arms"]) or "请使用 generate_grasp_pose 已返回的候选"
             raise ValueError(f"抓姿 {candidate_id} 未通过 {arm.arm_name} 的双端点 IK 检查。可选：{choices}")
@@ -226,13 +257,20 @@ def _check_and_store(ctx, phase, arm, candidate_id, attempt, requested_object):
         target = get_target(ctx, object_id)
         label = target["target_label"]
         current = bottle_pose(layout, label)
+        rise = ctx.lift_height_m
+        if ctx.last_grasp.lifts_executed:
+            rise = ctx.last_grasp.extra_rise_m
+            if (rise is None or ctx.last_grasp.steps != physics_steps(ctx)
+                    or ctx.last_grasp.lifts_executed != 1):
+                raise ValueError("该次夹持已执行过抬升，当前状态不适合继续抬升，请重新评估抓取")
+            attempt["corrective_lift"] = True
         vertices = np.asarray(target["vertices"], dtype=float)
         if vertices.ndim != 2 or vertices.shape[1] != 3 or len(vertices) < 4 or not np.isfinite(vertices).all():
             raise ValueError("目标缺少可用的碰撞网格")
         arm_root = _arm_root(task_env, arm)
         fingers = {link: f"{arm_root}/{link}" for link in arm.gripper_finger_links}
         paths, lift_offset = _plan_pickup_lift(ctx, arm, (ctx.roots, label, fingers),
-                                               vertices, current, aperture, attempt)
+                                               vertices, current, aperture, attempt, rise)
     else:
         raise ValueError(f"未知规划阶段 {phase!r}")
 
@@ -247,7 +285,7 @@ def _check_and_store(ctx, phase, arm, candidate_id, attempt, requested_object):
         result.pop("candidate_id")
         result["camera"] = attempt["camera"]
     elif phase == "lift":
-        result["planned_rise_m"] = ctx.lift_height_m
+        result["planned_rise_m"] = lift_offset[2]
         result["planned_offset_world_m"] = lift_offset
     return result
 

@@ -10,11 +10,20 @@ from .state import (HOLD_STEPS, check_joints, get_arm, get_playback, get_target,
                     mark_motion_started, physics_steps)
 
 
+def _extra_rise(heights, required, nominal, count):
+    """One small correction for a near miss that remained elevated throughout the hold."""
+    low, high = min(heights), max(heights)
+    if (count == 1 and required - 0.025 <= low <= required and high - low <= 0.005
+            and 0 < nominal - heights[-1] <= 0.040):
+        return nominal - heights[-1]
+    return None
+
+
 def _verify_lift(ctx, arm, final_joint_position, target):
     task_env = ctx.task_env
     layout = task_env.scene_manager.layout_manager
     label = target["target_label"]
-    starting_xyz = target["initial_target_pose"][:3, 3]
+    starting_xyz = np.asarray(ctx.report["target_start_world_m"])
     hold_heights = []
     for _ in range(HOLD_STEPS):
         ctx.playback.hold(arm, final_joint_position)
@@ -32,7 +41,23 @@ def _verify_lift(ctx, arm, final_joint_position, target):
         "robodojo_success": robodojo_success,
         "passed": ctx.passed,
     }
-    ctx.report.update(metrics)
+    grasp = ctx.last_grasp
+    grasp.steps = physics_steps(ctx)
+    if not ctx.passed:
+        grasp.extra_rise_m = _extra_rise(hold_heights, ctx.required_lift_m, ctx.lift_height_m,
+                                          grasp.lifts_executed)
+        if grasp.extra_rise_m is not None:
+            metrics.update(extra_rise_m=grasp.extra_rise_m,
+                           hint=f"Target just below goal. Keep jaws closed. A new check_motion phase=lift "
+                                f"for {grasp.arm} can check one short correction.")
+            ctx.log(f"保持高度略低，可重新规划补抬 {grasp.extra_rise_m * 1000:.1f} mm")
+        elif minimum_rise < 0.01:
+            metrics["hint"] = ("Target did not stay raised. Do not lift an empty gripper again. "
+                               "Consider opening, reobserving and choosing a different grasp.")
+        else:
+            metrics["hint"] = "Hold or scoring failed. Reassess the grasp. No further lift on this grasp."
+    ctx.report.setdefault("lift_history", []).append(dict(metrics))
+    ctx.report.update({k: v for k, v in metrics.items() if k not in ("hint", "extra_rise_m")})
     ctx.log(
         f"RoboDojo 判分：{'成功' if robodojo_success else '未通过'}。"
         f"保持期间目标最低抬升 {minimum_rise * 1000:.1f} mm，"
@@ -82,6 +107,11 @@ def move_arm(ctx, plan_id, segment):
     mark_motion_started(ctx)
     if segment != "lift":
         ctx.last_grasp = None
+    else:
+        if ctx.last_grasp is None or ctx.grasp_arm != plan.arm or ctx.grasp_object_id != plan.object_id:
+            raise ValueError("抬升计划与当前夹持状态不匹配")
+        ctx.last_grasp.lifts_executed += 1
+        ctx.last_grasp.extra_rise_m = None
     start_steps = playback.steps
     arms_used = ctx.report.setdefault("arms_used", [])
     if plan.arm not in arms_used:
@@ -96,14 +126,7 @@ def move_arm(ctx, plan_id, segment):
     elif segment == "lift":
         result.update(_verify_lift(ctx, arm, positions[-1], target))
     elif segment == "pregrasp":
-        batch = target["grasp_batch"]
-        if batch["shape"] == "tall" and len(batch["views"]) == 1:
-            wrist = "left_wrist" if plan.arm == "left_arm" else "right_wrist"
-            result["view_hint"] = (
-                f"The tall object's grasp used only {batch['views'][0]}. "
-                f"You may now observe {wrist} to inspect the middle before approach. "
-                "If you change the grasp, re-detect, measure and plan from the new observation."
-            )
+        result["hint"] = f"Pregrasp reached. The checked approach remains available on {plan_id}."
     elif segment == "approach":
         ctx.last_grasp = plan
         ctx.report.update(arm=plan.arm, candidate_rank=plan.candidate_id)

@@ -21,6 +21,8 @@ class MotionPlan:
     steps: int
     target_pose: np.ndarray | None
     completed: int = 0
+    lifts_executed: int = 0
+    extra_rise_m: float | None = None
 
     @property
     def pending(self):

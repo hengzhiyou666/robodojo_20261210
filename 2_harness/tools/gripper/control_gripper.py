@@ -55,5 +55,8 @@ def control_gripper(ctx, arm, command):
     horizontal = float(np.linalg.norm(displacement[:2]))
     ctx.log(f"闭爪复核：目标横向位移 {horizontal * 1000:.1f} mm，旋转 {rotation:.1f}°")
     return {**result, "object_id": plan.object_id, "closed_at_grasp": True,
+            "candidate_id": plan.candidate_id,
+            "hint": f"Jaws closed. Lifting requires a new check_motion phase=lift for {arm}. "
+                    "Opening releases the object. Holding is verified during lift.",
             "target_horizontal_displacement_m": horizontal, "target_rotation_deg": float(rotation)}
 
