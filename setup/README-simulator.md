@@ -22,7 +22,7 @@ git -C "$benchmark" submodule status
 | third_party/IsaacLab | `afca7b09d60d8beb9c1cb28b43066499940b969b` |
 | third_party/curobo | `d17b54ce32cba095c0b000c4c58777075d11de0e` |
 
-补丁让评测配置可以启用 PhysX 场景查询和 Isaac Sim GUI，分别用于射线/碰撞复核和实时预览。本项目的任务得分来自该提交的 RoboDojo 评分器。[RoboDojo 源码](https://github.com/RoboDojo-Benchmark/RoboDojo/tree/a2bf7a7e640eea2d9df9e8d8b967c809d079ad13)
+补丁只用于可选的 Isaac Sim 实时预览。无界面测评可以跳过两条补丁命令。本项目的任务得分来自该提交的 RoboDojo 评分器。[RoboDojo 源码](https://github.com/RoboDojo-Benchmark/RoboDojo/tree/a2bf7a7e640eea2d9df9e8d8b967c809d079ad13)
 
 ## 安装仿真与策略服务进程
 

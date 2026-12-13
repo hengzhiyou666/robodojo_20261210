@@ -1,15 +1,3 @@
-diff --git a/env/environment/base_env.py b/env/environment/base_env.py
-index eb5ac44..bb33099 100644
---- a/env/environment/base_env.py
-+++ b/env/environment/base_env.py
-@@ -123,6 +123,7 @@ class BaseEnv(gym.Env):
-         self.sim_cfg.decimation = config.decimation
-         self.sim_cfg.sim.dt = config.get("dt", 1 / 60)
-         self.sim_cfg.sim.render_interval = config.get("render_interval", 1)
-+        self.sim_cfg.sim.enable_scene_query_support = config.get("enable_scene_query_support", False)
-         self.sim_cfg.seed = self._global_seed if self._global_seed is not None else config.seed
-         if self.interactiveSceneCfg is None:
-             self.sim_cfg.scene = InteractiveSceneCfg(
 diff --git a/scripts/eval_policy.sh b/scripts/eval_policy.sh
 index 4c17e8a..13ed10e 100755
 --- a/scripts/eval_policy.sh
