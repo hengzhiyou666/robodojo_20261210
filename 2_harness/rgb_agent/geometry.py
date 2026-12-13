@@ -5,6 +5,7 @@ import numpy as np
 
 from .perception.cloud import build_clouds, select_masks
 from .perception.scale import refine_scale
+from .perception.surface import refine_if_needed
 from .workers import infer
 
 
@@ -14,6 +15,7 @@ def estimate(views):
                         for k in ("rgb", "K", "world_to_optical"))
     output = infer("depth", images=images, K=K, world_to_optical=poses)
     depth, info = refine_scale(images, K, poses, output["depth_m"])
+    depth, info = refine_if_needed(images, K, poses, depth, info)
     if depth.shape != images.shape[:3]:
         raise ValueError("Predicted depth and RGB grids differ")
     return dict(zip(views, depth)), info
